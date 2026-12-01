@@ -1,36 +1,7 @@
-# AutoXueXiTong · 学习通自动化
+AutoXueXiTong · 学习通自动化
 
 自动完成学习通的**课程任务点（视频/文档/音频）、章节测验、作业**。
 所有可变参数集中在 **`config.ini`**，改配置不用动代码。因为**`config.ini`**包含敏感信息, 所以我只上传了**`config.example.ini`**
-
-```
-R:\SuperStar\
-├── config.ini              ← 唯一需要改的文件（账号/AI/课程ID/倍速/准确率/提交开关）
-├── config.example.ini      ← 脱敏模板（分享/备份用这个）
-├── run.bat                 ← 双击运行（空参 = 开始刷课）
-├── requirements.txt
-├── superstar\              ← 主程序包
-│   ├── cli.py              命令行入口（run/login/courses/chapters/probe/quiz/show-config）
-│   ├── config.py           配置解析成强类型对象（75 个键全覆盖）
-│   ├── crypto.py           AES-128-CBC（登录参数加密，key=u2oh6Vu^HWe4_AES）
-│   ├── http.py             会话层：cookie 持久化、重试、限速、代理
-│   ├── login.py            登录：AES 密码登录 / cookie 导入 / 验证码
-│   ├── endpoints.py        全部接口地址（站点改版只改这里）
-│   ├── api.py              课程 / 章节 / 任务点解析 / 素材信息 / 上报
-│   ├── browser.py          ★ 浏览器引擎：视频真播 + 倍速伪装 + 文档阅读 + 题目提取 + 跨域 frame
-│   ├── course.py           选课与过滤
-│   ├── tasks.py            任务点调度（视频/文档/音频/测验），含播放器单例与降速
-│   ├── quiz.py             题目解析 + AI 作答 + 草稿 + 提交
-│   ├── homework.py         独立作业板块（跨域 iframe）
-│   ├── ai.py               AI 答题引擎（OpenAI 兼容）+ sqlite 题库
-│   ├── runner.py           总编排 + 统计报告
-│   └── logger.py           彩色日志 + 按天滚动文件
-├── tools\
-│   ├── selftest.py         离线自测（不联网，24 项）
-│   ├── check_config.py     校验 config.ini 每个键都被代码读取
-│   └── probe\              43 个抓包/校准脚本（站点改版时用）
-└── data\                   运行时产物：cookie、日志、答案库、报告、草稿、浏览器 profile
-```
 
 ---
 
