@@ -1,6 +1,6 @@
 # SuperStar · 学习通自动化
 
-Python 项目，自动完成学习通的**课程任务点（视频/文档/音频）、章节测验、作业**。
+自动完成学习通的**课程任务点（视频/文档/音频）、章节测验、作业**。
 所有可变参数集中在 **`config.ini`**，改配置不用动代码。因为**`config.ini`**包含敏感信息, 所以我只上传了**`config.example.ini`**
 
 ```
@@ -37,6 +37,8 @@ R:\SuperStar\
 ## 1. 快速开始
 
 ```bat
+克隆仓库: git clone https://github.com/Arolbr/AutoXueXiTong.git
+
 :: 0) 依赖（已装可跳过）
 pip install -r requirements.txt
 
