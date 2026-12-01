@@ -17,15 +17,14 @@ from superstar.login import Login  # noqa: E402
 from superstar.tasks import close_player, run_chapter  # noqa: E402
 
 NUM = sys.argv[1] if len(sys.argv) > 1 else "2.6"
+SPEC = sys.argv[2] if len(sys.argv) > 2 else "265649749:156224647"
 cfg = load()
-if len(sys.argv) > 2:
-    cfg.video.playback_rate = float(sys.argv[2])
 setup(cfg.storage.log_dir, "INFO", cfg.runtime.color, 7)
 s = ChaoxingSession(cfg)
 Login(s, cfg).run()
 api = ChaoxingAPI(s, cfg)
 
-course = parse_course_spec("265649749:156224647")
+course = parse_course_spec(SPEC)
 for c in api.list_courses():
     if c.key == course.key:
         course = c

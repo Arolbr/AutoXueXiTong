@@ -215,7 +215,11 @@ class AIAnswerer:
             return rule or Answer(question=q, confidence=0.0, source="none", reason="AI 无响应")
 
         best.question = q
-        if best.confidence >= self.ai.accuracy:
+        # 主观题（填空/简答/论述）没有唯一标准答案，AI 的 confidence 天然偏低，
+        # 用同一套阈值会把整题丢掉，所以这里单独放宽：只要有内容就采纳。
+        subjective = q.qtype in ("fill", "short")
+        threshold = 0.3 if subjective else self.ai.accuracy
+        if best.confidence >= threshold:
             best.accepted = True
             self.db.put(q, best)
         else:

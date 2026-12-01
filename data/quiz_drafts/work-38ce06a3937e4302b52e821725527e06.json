@@ -1,0 +1,33 @@
+{
+  "work_id": "work-38ce06a3937e4302b52e821725527e06",
+  "course": "265655217:156224686",
+  "chapter": "搭建WAMP环境",
+  "questions": [
+    {
+      "qid": "405836415",
+      "type": "short",
+      "stem": "【简答题]请简述WAMP环境的组成。填写答案?",
+      "options": []
+    },
+    {
+      "qid": "405836416",
+      "type": "short",
+      "stem": "【简答题]请简要描述怎么配置虚拟主机。填写答案",
+      "options": []
+    }
+  ],
+  "answers": [
+    {
+      "qid": "405836415",
+      "answer": "WAMP由Windows操作系统、Apache Web服务器、MySQL数据库和PHP（也常含Perl/Python）组成，用于搭建本地Web开发环境。",
+      "confidence": 0.98,
+      "source": "ai"
+    },
+    {
+      "qid": "405836416",
+      "answer": "在httpd.conf中启用虚拟主机配置文件，在VirtualHost段设置ServerName和DocumentRoot，重启Apache生效。",
+      "confidence": 0.65,
+      "source": "ai"
+    }
+  ]
+}

@@ -421,25 +421,47 @@ def run_quiz_browser(
     work_id: str,
     title: str = "",
 ) -> QuizResult:
-    """浏览器内提取题目 -> AI 作答 -> 存草稿。
+    """浏览器内完成章节测验：进 frame 取题 -> AI 作答 -> 填 DOM ->（按配置）提交。
 
-    学习通新版题目对 mooc-ans 接口有会话级校验（requests 直连 403），
-    且题干带 font-cxsecret 字体混淆，所以这里只负责「拿题 + 给答案」，
-    是否落笔提交由 [quiz] 配置与人工确认决定。
+    章节测验挂在 study 页的 doHomeWorkNew iframe 里，题目带 font-cxsecret 混淆，
+    所以整条链路都走浏览器；[quiz] auto_submit 决定最后是否点提交。
     """
+    import time as _t
+
+    from .browser import JS_WORK_PICK
+
     res = QuizResult()
-    log.info("浏览器提取测验《%s》 workid=%s", title or chapter.title, work_id)
+    log.info("处理章节测验《%s》 workid=%s", title or chapter.title, work_id)
+
+    # 1) 进章节页并等测验 frame 就绪
     try:
-        data = player.extract_work(api.study_url(course, chapter))
+        player._navigate(api.study_url(course, chapter))
     except Exception as exc:  # noqa: BLE001
-        res.message = f"浏览器提取失败: {exc}"
+        res.message = f"打开章节失败: {exc}"
         log.warning(res.message)
         return res
+    _t.sleep(cfg.video.load_timeout / 3 + 10)
+
+    ctx = player.find_frame_ctx("doHomeWorkNew", timeout=25)
+    raw = ""
+    if ctx:
+        raw = player.eval_in_ctx(ctx, JS_WORK_PICK, 25)
+    if not raw or '"n":0' in str(raw):
+        # 回退：直接在整页里找题目
+        try:
+            data = player.extract_work(api.study_url(course, chapter))
+            raw = json.dumps(data, ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("回退提取失败: %s", exc)
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {}
 
     items = data.get("items") or []
     res.total = len(items)
     if not items:
-        res.message = "页面上没有找到 .TiMu 题目节点"
+        res.message = "页面上没有找到题目节点（可能这一节没有测验）"
         log.warning(res.message)
         return res
 
@@ -499,11 +521,55 @@ def run_quiz_browser(
     )
 
     res.message = (
-        f"已提取 {res.total} 题，AI 作答 {res.answered} 题（达标 {res.accepted}），"
-        f"草稿见 data/quiz_drafts/{work_id}.json"
+        f"已提取 {res.total} 题，AI 作答 {res.answered} 题（达标 {res.accepted}）"
     )
+
+    # 2) 填 DOM：选择题点选项，填空/简答写 UEditor
+    pairs: list[dict[str, Any]] = []
+    text_pairs: list[dict[str, Any]] = []
+    for a in answers:
+        if not (a.accepted and a.value):
+            continue
+        q = a.question
+        if q.qtype in ("single", "multiple"):
+            pairs.append({"qid": q.qid, "letters": list(a.value)})
+        elif q.qtype == "judge":
+            pairs.append({"qid": q.qid, "letters": [], "match": a.value})
+        elif q.qtype == "fill":
+            text_pairs.append({"qid": q.qid, "values": [v for v in a.value.split("|||") if v != ""]})
+        elif q.qtype == "short":
+            text_pairs.append({"qid": q.qid, "values": [a.value]})
+
+    filled = player.fill_answers(pairs, ctx=ctx) if pairs else {"filled": 0}
+    if text_pairs:
+        # 填空/简答要先点开作答框，UEditor 和隐藏 input 才会被创建
+        player.open_text_editors([p["qid"] for p in text_pairs], ctx=ctx)
+        _t.sleep(1.5)
+        filled_text = player.fill_text_answers(text_pairs, ctx=ctx)
+    else:
+        filled_text = {"filled": 0}
+    total_filled = filled.get("filled", 0) + filled_text.get("filled", 0)
+    res.message += f"，已填选择 {filled.get('filled', 0)} 题、填空/简答 {filled_text.get('filled', 0)} 题"
+
+    # 3) 提交（受 [quiz] auto_submit 控制）
+    if cfg.runtime.dry_run:
+        res.message += "（演练模式，未提交）"
+    elif not cfg.quiz.auto_submit:
+        res.message += "；quiz.auto_submit=false，只填不交"
+    elif total_filled == 0:
+        res.message += "；没有可填的题，不提交"
+    else:
+        sub = player.submit_page(confirm=True, ctx=ctx)
+        _t.sleep(2)
+        page_now = player.eval_in_ctx(ctx, "(document.body?document.body.innerText:'').replace(/\\s+/g,' ').slice(0,200)", 12) if ctx else player.page_text(200)
+        res.submitted = bool(sub.get("confirmed")) or ("提交成功" in str(page_now)) or ("已完成" in str(page_now))
+        score = _extract_score({"text": str(page_now)})
+        if score:
+            res.score = score
+        res.message += f"；提交={sub.get('confirmed')}；页面={str(page_now)[:60]}"
+
     if "font-cxsecret" in json.dumps(items, ensure_ascii=False):
-        res.message += "；题干含字体混淆，答案仅供参考"
+        res.message += "；题干含字体混淆，已用 OCR 校正"
     log.info(res.message)
     return res
 

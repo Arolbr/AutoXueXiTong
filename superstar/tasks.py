@@ -269,7 +269,9 @@ def handle_job(
     chapter: Chapter,
     job: Job,
 ) -> TaskStat:
-    if job.finished and cfg.task.skip_finished:
+    # isPassed 只对视频可信；课件/测验的完成度由章节任务点剩余数决定，
+    # 所以这里只对视频做「已完成跳过」，其余交给章节级判断。
+    if cfg.task.skip_finished and job.kind == "video" and job.finished:
         st = TaskStat(kind=job.kind, title=job.title, ok=True, skipped=True, note="已完成，跳过")
         log.info("跳过已完成任务点《%s》", job.title[:30])
         return st
@@ -352,9 +354,31 @@ def run_chapter(api: ChaoxingAPI, ai: AIAnswerer, cfg: Config, course: Course, c
         res.stats.append(st)
         api.s.human_sleep()
 
+    # 章节是否真的完成，以服务端「剩余任务点数量」为准（isPassed 只看视频）
+    remaining: int | None = None
+    try:
+        page = api.s.get(api.study_url(course, chapter), referer=api.study_url(course, chapter))
+        chapters = api._parse_chapters(page.text or "") if page.text else []
+        for c in chapters:
+            if str(c.knowledge_id) == str(chapter.knowledge_id):
+                remaining = c.job_count
+                chapter.job_count = c.job_count
+                chapter.finished = c.finished
+                break
+    except Exception as exc:  # noqa: BLE001
+        log.debug("复查章节任务点失败: %s", exc)
+
+    if remaining is not None:
+        res.note = f"服务端剩余任务点 {remaining}"
+        if remaining > 0:
+            log.warning("章节《%s》仍有 %d 个任务点未完成", chapter.title[:24], remaining)
+        else:
+            log.info("章节《%s》任务点已清零 ✅", chapter.title[:24])
+
     log.info(
-        "章节完成: %d/%d 任务点",
+        "章节完成: %d/%d 任务点%s",
         res.done,
         res.total,
+        f"（服务端剩余 {remaining}）" if remaining is not None else "",
     )
     return res

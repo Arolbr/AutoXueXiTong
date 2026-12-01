@@ -362,13 +362,17 @@ class ChaoxingAPI:
             return int(mm.group(1)) if mm else 0
 
         def is_finished(node: Any) -> bool:
+            """章节是否完成：以「剩余任务点数量」为准，isPassed 只管视频。"""
             cls = node.get("class") or ""
             if any(x in cls for x in ("finished", "Completed", "complete")):
                 return True
             if self._safe_xpath(node, ['.//*[contains(@class,"icon_Completed") or contains(@class,"catalog_jindu_ok")]']):
                 return True
             txt = node.xpath("string(.)")
-            return "已完成" in txt and "待完成" not in txt
+            if "已完成" in txt and "待完成" not in txt:
+                return True
+            # 没有待完成任务点 = 这一节做完了（课件/测验也计入这里）
+            return job_count(node) == 0
 
         # 结构化：div.chapter_item id="cur{knowledgeid}"
         try:
@@ -494,7 +498,18 @@ class ChaoxingAPI:
         return None
 
     def get_jobs(self, course: Course, chapter: Chapter) -> list[Job]:
-        """任务点清单：mooc-ans/knowledge/cards 返回的 HTML 里每个 iframe 是一个任务点。"""
+        """任务点清单。
+
+        优先解析课程卡片页里的 mArg JSON——它带完整的 type / property.module，
+        能区分视频、文档课件、图片课件（insertimage）和测验（work）。
+        iframe HTML 作为兜底。
+        """
+        data = self.load_marg(course, chapter)
+        if data.get("attachments"):
+            jobs = self._parse_marg_jobs(data)
+            log.debug("mArg 任务点 %d 个: %s", len(jobs), [(j.kind, j.title[:10]) for j in jobs])
+            return jobs
+
         params = self._params(
             clazzid=course.clazz_id,
             courseid=course.course_id,
@@ -516,7 +531,7 @@ class ChaoxingAPI:
             page = r.text or ""
             if "<iframe" in page:
                 jobs = self._parse_jobs_html(page)
-                log.debug("任务点 %d 个: %s", len(jobs), [(j.kind, j.title[:12]) for j in jobs])
+                log.debug("iframe 任务点 %d 个", len(jobs))
                 return jobs
             if page.lstrip().startswith("{"):
                 try:
@@ -528,6 +543,68 @@ class ChaoxingAPI:
         log.warning("章节《%s》未取到任务点", chapter.title)
         return []
 
+    def _parse_marg_jobs(self, data: dict[str, Any]) -> list[Job]:
+        """mArg.attachments -> Job 列表。"""
+        jobs: list[Job] = []
+        for a in data.get("attachments") or []:
+            if not isinstance(a, dict):
+                continue
+            prop = a.get("property") or {}
+            if not isinstance(prop, dict):
+                prop = {}
+            t = str(a.get("type") or "").strip().lower()
+            module = str(prop.get("module") or "").strip().lower()
+            name = str(a.get("name") or prop.get("name") or "").strip()
+
+            kind = ""
+            if t in ("video",) or module in ("insertvideo", "video"):
+                kind = "video"
+            elif t in ("document", "doc") or module in ("insertdoc", "insertimage", "insertimg",
+                                                        "insertppt", "document", "doc"):
+                kind = "document"
+            elif t in ("workid", "work", "homework") or module in ("work", "insertwork"):
+                kind = "quiz"
+            elif module in ("insertbbs", "insertbbsi", "insertaudio"):
+                # 讨论/音频：讨论跳过；音频按文档处理（播放即上报）
+                if module == "insertaudio":
+                    kind = "audio"
+                else:
+                    continue
+            elif not t and not module:
+                continue
+            else:
+                kind = "document" if prop.get("objectid") or a.get("objectId") else "unknown"
+                if kind == "unknown":
+                    continue
+
+            jobid = str(a.get("jobid") or prop.get("jobid") or "")
+            obj = str(a.get("objectId") or prop.get("objectid") or "")
+            if not (jobid or obj):
+                continue
+            jobs.append(
+                Job(
+                    kind=kind,
+                    job_id=jobid,
+                    object_id=obj,
+                    title=(name or f"{kind}:{jobid or obj}")[:80],
+                    dtoken="",
+                    duration=int(a.get("attDuration") or 0),
+                    # isPassed 只对视频有效；课件/测验的完成度只能看章节任务点剩余数，
+                    # 所以这里不拿 isPassed 去标它们，免得误判成「已完成」或永远「未完成」。
+                    finished=bool(a.get("isPassed")) if kind == "video" else False,
+                    extra={
+                        "mid": a.get("mid", ""),
+                        "other_info": str(a.get("otherInfo") or "").split("&")[0],
+                        "att_duration_enc": a.get("attDurationEnc", ""),
+                        "face_enc": a.get("videoFaceCaptureEnc", ""),
+                        "play_time": a.get("playTime", 0),
+                        "module": module,
+                        "raw": a,
+                    },
+                )
+            )
+        return jobs
+
     def _parse_jobs_html(self, page: str) -> list[Job]:
         import html as html_mod
 
@@ -538,9 +615,16 @@ class ChaoxingAPI:
             "insertaudio": "audio",
             "insertdoc": "document",
             "document": "document",
+            # 图片课件：学习通的 ppt 截图集，type 字段是 None，只能靠 module 认
+            "insertimage": "document",
+            "insertimg": "document",
+            "insertppt": "document",
             "work": "quiz",
             "insertwork": "quiz",
             "quiz": "quiz",
+            # 讨论区任务点不需要做
+            "insertbbs": "skip",
+            "insertbbsi": "skip",
         }
         for m in re.finditer(r"<iframe[^>]*>", page):
             tag = m.group(0)
@@ -549,7 +633,7 @@ class ChaoxingAPI:
                 continue
             module = mm.group(1).strip()
             kind = module_kind.get(module, "unknown")
-            if kind == "unknown":
+            if kind in ("unknown", "skip"):
                 continue
             dm = re.search(r'data="([^"]*)"', tag)
             data: dict[str, Any] = {}

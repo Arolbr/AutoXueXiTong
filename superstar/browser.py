@@ -121,19 +121,39 @@ JS_OPEN_DOC = """(()=>{
   return clicked;
 })()"""
 
-# 递归滚动所有可滚动容器，模拟真实阅读/翻页
+# 递归滚动所有可滚动容器到「底部」，并尝试翻到最后一页。
+# 学习通的课件任务点要滑到最底才算完成，光靠 scrollBy 小步移动，
+# 长课件滚不到头。
 JS_SCROLL = """(()=>{
-  let n=0;
+  let n=0, atBottom=0, containers=0;
   function walk(doc, depth){
     if(depth>5) return;
     try{
       const cands=[doc.scrollingElement, doc.documentElement, doc.body,
         ...doc.querySelectorAll('.pdfViewer,.scrollDiv,.viewerContainer,.pdf-container,[class*=scroll],[class*=viewer]')];
       cands.forEach(el=>{
-        try{ if(el && el.scrollBy){ el.scrollBy(0, 450); n++; } }catch(e){}
+        try{
+          if(!el || el.scrollHeight===undefined) return;
+          containers++;
+          const maxTop = Math.max(0, (el.scrollHeight||0) - (el.clientHeight||0));
+          if(maxTop <= 2){ atBottom++; return; }
+          // 先小步推进，触底后直接定位到底
+          if((el.scrollTop||0) + 400 < maxTop){
+            if(el.scrollBy) el.scrollBy(0, 400);
+            else el.scrollTop = (el.scrollTop||0) + 400;
+          }else{
+            el.scrollTop = maxTop;
+            atBottom++;
+          }
+          n++;
+        }catch(e){}
       });
+      // 翻页到底：点「下一页」直到没有下一页
       doc.querySelectorAll('.next,.nextPage,.pdf-next,[class*=nextPage],.turn-next').forEach(b=>{
-        try{ b.click(); n++; }catch(e){}
+        try{
+          const dis = b.disabled || (b.className||'').toString().includes('disabled');
+          if(!dis){ b.click(); n++; }
+        }catch(e){}
       });
       doc.querySelectorAll('iframe').forEach(f=>{
         try{ if(f.contentDocument) walk(f.contentDocument, depth+1); }catch(e){}
@@ -141,7 +161,7 @@ JS_SCROLL = """(()=>{
     }catch(e){}
   }
   walk(document,0);
-  return n;
+  return JSON.stringify({scrolled:n, atBottom:atBottom, containers:containers});
 })()"""
 
 # 找题目卡片：章节测验用 .TiMu，作业作答页用 .questionLi，两种都支持
@@ -398,7 +418,6 @@ class VideoPlayer:
 
     # ------------------------------------------------------------------ 跨域 frame ----
     def _call(self, method: str, params: dict | None = None, budget: float = 10.0) -> dict[str, Any]:
-        """发一条 CDP 命令并等它的响应（丢弃事件）。"""
         assert self.ws is not None
         i = self._send(method, params)
         t0 = time.time()
@@ -455,6 +474,101 @@ class VideoPlayer:
 
     def eval_in_frame_containing(self, keyword: str, expr: str, url_keyword: str = "") -> str:
         """在「URL 含 url_keyword」或「innerText 含 keyword」的那个 frame 里执行表达式。"""
+        tree = self._call("Page.getFrameTree", {}, 8).get("result", {}).get("frameTree", {})
+        frames: list[dict[str, Any]] = []
+
+        def collect(node: dict[str, Any]) -> None:
+            frames.append(node.get("frame", {}))
+            for ch in node.get("childFrames", []) or []:
+                collect(ch)
+
+        if tree:
+            collect(tree)
+
+        for fr in frames:
+            fid = fr.get("id")
+            url = fr.get("url", "") or ""
+            if not fid:
+                continue
+            if url_keyword and url_keyword not in url:
+                continue
+            ctx = self._call("Page.createIsolatedWorld", {"frameId": fid, "grantUniveralAccess": True}, 6)
+            ctx_id = ctx.get("result", {}).get("executionContextId")
+            if not ctx_id:
+                continue
+            if keyword:
+                probe = self._call(
+                    "Runtime.evaluate",
+                    {"contextId": ctx_id, "expression": "document.body?document.body.innerText.slice(0,3000):''",
+                     "returnByValue": True},
+                    8,
+                )
+                txt = str(probe.get("result", {}).get("result", {}).get("value") or "")
+                if keyword not in txt:
+                    continue
+            r = self._call(
+                "Runtime.evaluate",
+                {"contextId": ctx_id, "expression": expr, "returnByValue": True, "awaitPromise": True},
+                15,
+            )
+            val = r.get("result", {}).get("result", {}).get("value")
+            if val is not None:
+                return str(val)
+        return ""
+
+    def find_frame_ctx(self, url_keyword: str, timeout: float = 35.0) -> int | None:
+        """按 URL 关键字找 frame，返回它的 executionContextId（可跨域执行 JS）。"""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            tree = self._call("Page.getFrameTree", {}, 8).get("result", {}).get("frameTree", {})
+            frames: list[dict[str, Any]] = []
+
+            def collect(node: dict[str, Any]) -> None:
+                frames.append(node.get("frame", {}))
+                for ch in node.get("childFrames", []) or []:
+                    collect(ch)
+
+            if tree:
+                collect(tree)
+            for fr in frames:
+                if url_keyword in (fr.get("url") or ""):
+                    ctx = self._call(
+                        "Page.createIsolatedWorld",
+                        {"frameId": fr["id"], "grantUniveralAccess": True},
+                        8,
+                    )
+                    cid = ctx.get("result", {}).get("executionContextId")
+                    if cid:
+                        log.debug("命中 frame: %s -> ctx %s", (fr.get("url") or "")[:90], cid)
+                        return int(cid)
+            time.sleep(2)
+        return None
+
+    def eval_in_ctx(self, ctx_id: int, expr: str, budget: float = 25.0) -> str:
+        r = self._call(
+            "Runtime.evaluate",
+            {"contextId": ctx_id, "expression": expr, "returnByValue": True, "awaitPromise": True},
+            budget,
+        )
+        return str(r.get("result", {}).get("result", {}).get("value") or "")
+
+    def chapter_quiz_url(self) -> str:
+        """当前页面里章节测验的真实作答地址（doHomeWorkNew，带 workAnswerId/enc）。"""
+        tree = self._call("Page.getFrameTree", {}, 8).get("result", {}).get("frameTree", {})
+        frames: list[dict[str, Any]] = []
+
+        def collect(node: dict[str, Any]) -> None:
+            frames.append(node.get("frame", {}))
+            for ch in node.get("childFrames", []) or []:
+                collect(ch)
+
+        if tree:
+            collect(tree)
+        for fr in frames:
+            u = fr.get("url") or ""
+            if "doHomeWorkNew" in u or ("work/task" in u and "workId=" in u):
+                return u
+        return ""
         tree = self._call("Page.getFrameTree", {}, 8).get("result", {}).get("frameTree", {})
         frames: list[dict[str, Any]] = []
 
@@ -628,7 +742,11 @@ class VideoPlayer:
 
     # ------------------------------------------------------------------ 文档 ----
     def read_document(self, study_url: str, seconds: int = 60, title: str = "") -> PlayResult:
-        """打开文档任务点并模拟阅读：切卡片 + 周期滚动/翻页，让网页自己上报时长。"""
+        """打开文档/课件任务点并模拟阅读：切卡片 + 滚到底 + 翻到最后一页。
+
+        学习通的课件要「看到底」才算完成，所以这里会一直往下滚直到触底，
+        再在底部停留一会儿让页面把进度上报上去。
+        """
         res = PlayResult(total=float(seconds))
         log.info("浏览器阅读: %s (停留 %ds)", title[:40], seconds)
         self._navigate(study_url)
@@ -638,23 +756,31 @@ class VideoPlayer:
         time.sleep(4)
 
         t0 = time.time()
+        bottom_hits = 0
         while time.time() - t0 < seconds:
-            n = self._eval(JS_SCROLL, 6)
-            log.debug("滚动事件 %s", n)
-            time.sleep(6)
+            raw = self._eval(JS_SCROLL, 10)
+            info: dict[str, Any] = {}
+            try:
+                info = json.loads(raw) if raw else {}
+            except ValueError:
+                info = {}
+            if info.get("atBottom"):
+                bottom_hits += 1
+            log.debug("滚动: %s", info)
+            # 触底后多滚几次，确保最后一页真的加载并上报
+            time.sleep(3 if bottom_hits < 2 else 6)
 
         res.ok = True
         res.played = round(time.time() - t0, 1)
-        res.note = f"文档停留 {res.played:.0f}s，网页已自行上报阅读进度"
+        res.note = f"文档停留 {res.played:.0f}s，已滚动 {bottom_hits} 次触底"
         log.info("文档结束: %s", res.note)
         return res
 
     # ------------------------------------------------------------------ 作答/提交 ----
-    def fill_answers(self, pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    def fill_answers(self, pairs: list[dict[str, Any]], ctx: int | None = None) -> dict[str, Any]:
         """按 [{qid, letters}] 在当前页面点选答案，返回逐题结果。
 
-        作业页结构：div.questionLi[id=question{qid}] > div.answerBg[onclick=addChoice]
-        字母在 span[data="A"]，点完页面自己把答案写进 input#answer{qid}。
+        ctx 非空时在指定 frame 里执行（章节测验在 doHomeWorkNew iframe 内）。
         """
         if not pairs:
             return {"filled": 0, "details": []}
@@ -686,7 +812,7 @@ class VideoPlayer:
           return JSON.stringify({filled:filled, details:details});
         })()"""
         js = js.replace("__PAIRS__", json.dumps(pairs, ensure_ascii=False))
-        raw = self._eval(js, 25)
+        raw = self.eval_in_ctx(ctx, js, 25) if ctx else self._eval(js, 25)
         try:
             out = json.loads(raw) if raw else {"filled": 0, "details": []}
         except ValueError:
@@ -694,10 +820,42 @@ class VideoPlayer:
         log.info("填写答案: %s 题成功", out.get("filled"))
         return out if isinstance(out, dict) else {"filled": 0, "details": []}
 
-    def fill_text_answers(self, pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    def open_text_editors(self, qids: list[str], ctx: int | None = None) -> int:
+        """点开「填写答案」，让 UEditor 和隐藏 input#answer{qid} 真正创建出来。"""
+        if not qids:
+            return 0
+        js = """(()=>{
+          const qids=__QIDS__;
+          let n=0;
+          qids.forEach(qid=>{
+            const q=document.getElementById('question'+qid)
+                   || document.querySelector('.TiMu[data="'+qid+'"]')
+                   || document.querySelector('.questionLi[data="'+qid+'"]')
+                   || document.querySelector('[data="'+qid+'"]');
+            if(!q) return;
+            let btn=null;
+            q.querySelectorAll('a,button,span,div').forEach(b=>{
+              const t=(b.innerText||'').replace(/\\s+/g,'').trim();
+              if(!btn && t && t.length<12 && /填写答案|单击此处|开始作答|作答/.test(t)) btn=b;
+            });
+            if(btn){ try{ btn.click(); n++; }catch(e){} }
+          });
+          return n;
+        })()"""
+        js = js.replace("__QIDS__", json.dumps(qids, ensure_ascii=False))
+        raw = self.eval_in_ctx(ctx, js, 15) if ctx else self._eval(js, 15)
+        try:
+            n = int(str(raw).strip() or 0)
+        except ValueError:
+            n = 0
+        log.info("点开作答框: %d 个", n)
+        return n
+
+    def fill_text_answers(self, pairs: list[dict[str, Any]], ctx: int | None = None) -> dict[str, Any]:
         """填空题 / 简答题：往 UEditor 富文本框里写文本。
 
         pairs: [{"qid": "...", "values": ["第一空答案", "第二空答案"]}]
+        ctx 非空时在指定 frame 里执行。
         优先用 UEditor 官方 API，再退到实例数组，最后直接写 iframe body。
         """
         if not pairs:
@@ -733,7 +891,9 @@ class VideoPlayer:
                 }
               }
             }catch(e){}
-            // 3) 直接写 iframe body
+            // 3) 直接写 iframe body。这里不调 sync()：
+            //    sync 会把编辑器内部（可能为空的）数据反写回 input，
+            //    反而把下面刚设好的答案冲掉。
             try{
               const f=ed.querySelector('iframe');
               if(f && f.contentDocument && f.contentDocument.body){
@@ -762,12 +922,23 @@ class VideoPlayer:
               if(via) done++;
             });
             if(done>0) filled++;
+            // 系统是用 input#answer{qid} 判断「是否已作答」的，
+            // 光写 UEditor 不算，必须把文本同步进去。
+            try{
+              const inp=document.getElementById('answer'+qid);
+              if(inp){
+                inp.value = values.join('|||');
+                inp.setAttribute('value', inp.value);
+                try{ inp.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
+                try{ inp.dispatchEvent(new Event('change',{bubbles:true})); }catch(e){}
+              }
+            }catch(e){}
             details.push({qid:qid, ok:done>0, editors:editors.length, written:done});
           });
           return JSON.stringify({filled:filled, details:details});
         })()"""
         js = js.replace("__PAIRS__", json.dumps(pairs, ensure_ascii=False))
-        raw = self._eval(js, 30)
+        raw = self.eval_in_ctx(ctx, js, 30) if ctx else self._eval(js, 30)
         try:
             out = json.loads(raw) if raw else {"filled": 0, "details": []}
         except ValueError:
@@ -775,8 +946,9 @@ class VideoPlayer:
         log.info("填写文本答案: %s 题", out.get("filled"))
         return out if isinstance(out, dict) else {"filled": 0, "details": []}
 
-    def submit_page(self, confirm: bool = True, wait: float = 3.0) -> dict[str, Any]:
-        """点「提交」。confirm=True 时把后续「确定」弹窗也点掉。"""
+    def submit_page(self, confirm: bool = True, wait: float = 3.0, ctx: int | None = None) -> dict[str, Any]:
+        """点「提交」。confirm=True 时把后续「确定」弹窗也点掉。ctx 非空时在指定 frame 内执行。"""
+        ev = (lambda expr, budget: self.eval_in_ctx(ctx, expr, budget)) if ctx else self._eval
         click_js = """(()=>{
           const cands=[...document.querySelectorAll('a,button,input[type=button]')];
           const hit=cands.find(b=>/^(提交|提交作业|交卷|保存并提交)$/.test((b.innerText||b.value||'').trim()))
@@ -785,22 +957,38 @@ class VideoPlayer:
           hit.click();
           return JSON.stringify({ok:true, text:(hit.innerText||hit.value||'').trim()});
         })()"""
-        raw = self._eval(click_js, 15)
+        raw = ev(click_js, 15)
         log.info("点击提交: %s", raw)
         result: dict[str, Any] = {"clicked": raw, "confirmed": False}
         if not confirm:
             return result
 
         time.sleep(wait)
+        # 弹窗里的「确定」onclick 是 submitCheckTimes()；主提交按钮是 btnBlueSubmit()。
+        # 早先按文本匹配会点到主按钮，导致弹窗一直开着、提交不生效。
         confirm_js = """(()=>{
-          const cands=[...document.querySelectorAll('a,button,input[type=button],.jb_btn,.bluebtn')];
-          const hit=cands.find(b=>/^(确定|确认|是|提交|继续提交)$/.test((b.innerText||b.value||'').trim()));
+          const cands=[...document.querySelectorAll('a,button,input[type=button],.jb_btn,.bluebtn,.pop_bnt_blue,.layui-layer-btn0')];
+          const pick=b=>{
+            const t=(b.innerText||b.value||'').trim();
+            const oc=(b.getAttribute('onclick')||'');
+            if(/btnBlueSubmit/.test(oc)) return false;
+            return /^(确定|确认|是|继续提交)$/.test(t);
+          };
+          let hit=cands.find(b=>{
+            const oc=(b.getAttribute('onclick')||'');
+            return /submitCheckTimes|hideWindow|verifyCode/.test(oc) && /确定|确认/.test((b.innerText||'').trim());
+          });
+          if(!hit) hit=cands.find(pick);
           if(!hit) return JSON.stringify({ok:false, reason:'没有确认按钮'});
           hit.click();
-          return JSON.stringify({ok:true, text:(hit.innerText||hit.value||'').trim()});
+          return JSON.stringify({ok:true, text:(hit.innerText||hit.value||'').trim(),
+                                 onclick:(hit.getAttribute('onclick')||'').slice(0,40)});
         })()"""
-        raw2 = self._eval(confirm_js, 15)
-        result["confirmed"] = "true" in str(raw2)
+        raw2 = ev(confirm_js, 15)
+        # 弹窗常挂在父窗口，frame 里找不到就到顶层再试一次
+        if '"ok":false' in str(raw2) and ctx:
+            raw2 = self._eval(confirm_js, 15)
+        result["confirmed"] = '"ok":true' in str(raw2)
         log.info("确认弹窗: %s", raw2)
         time.sleep(2)
         return result
