@@ -946,6 +946,43 @@ class VideoPlayer:
         log.info("填写文本答案: %s 题", out.get("filled"))
         return out if isinstance(out, dict) else {"filled": 0, "details": []}
 
+    def save_draft_page(self, ctx: int | None = None) -> dict[str, Any]:
+        """点「暂时保存」，把答案存成草稿。不点这个，服务端什么都不会留。"""
+        ev = (lambda expr, budget: self.eval_in_ctx(ctx, expr, budget)) if ctx else self._eval
+        js = """(()=>{
+          const cands=[...document.querySelectorAll('a,button,input[type=button]')];
+          let hit=cands.find(b=>{
+            const oc=(b.getAttribute('onclick')||'');
+            return /noSubmit/.test(oc);
+          });
+          if(!hit) hit=cands.find(b=>/^(暂时保存|保存|暂存)$/.test((b.innerText||b.value||'').trim()));
+          if(!hit) return JSON.stringify({ok:false, reason:'没有保存按钮'});
+          hit.click();
+          return JSON.stringify({ok:true, text:(hit.innerText||hit.value||'').trim(),
+                                 onclick:(hit.getAttribute('onclick')||'').slice(0,40)});
+        })()"""
+        raw = ev(js, 15)
+        log.info("暂时保存: %s", raw)
+        result: dict[str, Any] = {"clicked": raw, "saved": '"ok":true' in str(raw)}
+        time.sleep(3)
+        # 保存后可能有「确定」提示
+        confirm_js = """(()=>{
+          const cands=[...document.querySelectorAll('a,button,input[type=button],.jb_btn,.bluebtn,.pop_bnt_blue')];
+          const hit=cands.find(b=>{
+            const oc=(b.getAttribute('onclick')||'');
+            if(/btnBlueSubmit/.test(oc)) return false;
+            return /^(确定|确认|是)$/.test((b.innerText||b.value||'').trim());
+          });
+          if(!hit) return JSON.stringify({ok:false});
+          hit.click();
+          return JSON.stringify({ok:true, text:(hit.innerText||b.value||'').trim()});
+        })()"""
+        raw2 = ev(confirm_js, 12)
+        result["confirmed"] = '"ok":true' in str(raw2)
+        log.info("保存确认: %s", raw2)
+        time.sleep(2)
+        return result
+
     def submit_page(self, confirm: bool = True, wait: float = 3.0, ctx: int | None = None) -> dict[str, Any]:
         """点「提交」。confirm=True 时把后续「确定」弹窗也点掉。ctx 非空时在指定 frame 内执行。"""
         ev = (lambda expr, budget: self.eval_in_ctx(ctx, expr, budget)) if ctx else self._eval
@@ -964,25 +1001,37 @@ class VideoPlayer:
             return result
 
         time.sleep(wait)
-        # 弹窗里的「确定」onclick 是 submitCheckTimes()；主提交按钮是 btnBlueSubmit()。
-        # 早先按文本匹配会点到主按钮，导致弹窗一直开着、提交不生效。
+        # 提交后的弹窗是「您还有未做完的单选题，确认提交吗？[提交][取消]」，
+        # 按钮文案是「提交」不是「确定」。早先按「确定」全局找，会点到页面上
+        # 隐藏的验证码按钮 verifyCode()，看起来点了却没提交。
         confirm_js = """(()=>{
+          const isMain=b=>/submitValidate|btnBlueSubmit/.test(b.getAttribute('onclick')||'');
+          // 学习通的弹窗是分开的：popWord 放文案、popBottom 放按钮，
+          // 所以要把弹窗所有可见容器合起来找。
+          const boxes=[...document.querySelectorAll('[class*=popBottom],[class*=popBox],[class*=popSetDiv],[class*=layer],.jb_btn')]
+            .filter(e=>e.offsetParent!==null);
+          for(const box of boxes){
+            const btn=[...box.querySelectorAll('a,button,input[type=button]')].find(b=>{
+              const t=(b.innerText||b.value||'').trim();
+              return /^(提交|确定|确认|是)$/.test(t) && !isMain(b);
+            });
+            if(btn){
+              btn.click();
+              return JSON.stringify({ok:true, text:(btn.innerText||btn.value||'').trim(),
+                                     onclick:(btn.getAttribute('onclick')||'').slice(0,40), via:'box'});
+            }
+          }
+          // 回退：全局找，排除主提交和验证码按钮
           const cands=[...document.querySelectorAll('a,button,input[type=button],.jb_btn,.bluebtn,.pop_bnt_blue,.layui-layer-btn0')];
-          const pick=b=>{
+          const hit=cands.find(b=>{
             const t=(b.innerText||b.value||'').trim();
             const oc=(b.getAttribute('onclick')||'');
-            if(/btnBlueSubmit/.test(oc)) return false;
-            return /^(确定|确认|是|继续提交)$/.test(t);
-          };
-          let hit=cands.find(b=>{
-            const oc=(b.getAttribute('onclick')||'');
-            return /submitCheckTimes|hideWindow|verifyCode/.test(oc) && /确定|确认/.test((b.innerText||'').trim());
+            if(isMain(b) || /verifyCode|workVerifyCode/.test(oc)) return false;
+            return /^(确定|确认|是|提交|继续提交)$/.test(t);
           });
-          if(!hit) hit=cands.find(pick);
           if(!hit) return JSON.stringify({ok:false, reason:'没有确认按钮'});
           hit.click();
-          return JSON.stringify({ok:true, text:(hit.innerText||hit.value||'').trim(),
-                                 onclick:(hit.getAttribute('onclick')||'').slice(0,40)});
+          return JSON.stringify({ok:true, text:(hit.innerText||hit.value||'').trim(), via:'global'});
         })()"""
         raw2 = ev(confirm_js, 15)
         # 弹窗常挂在父窗口，frame 里找不到就到顶层再试一次

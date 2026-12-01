@@ -96,13 +96,8 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
         res.message = "没有 workId，跳过"
         log.warning(res.message)
         return res
-    if not item.answer_id or item.answer_id == "0":
-        res.message = (
-            f"作业《{item.title}》还没有答题记录（answerId=0），"
-            "需要先在页面上点一次「开始作答」生成，之后才能自动处理"
-        )
-        log.warning(res.message)
-        return res
+    # 注意：answerId=0 不代表做不了。列表里那条带 answerId=0 的 URL 直接打开，
+    # 学习通会在进页面的瞬间自动建好答题记录（实测 workId=56791085 -> 56314908）。
 
     log.info("作业《%s》 workId=%s", item.title, item.work_id)
     try:
@@ -112,7 +107,22 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
         log.warning(res.message)
         return res
 
+    # 已提交的作业打开的是「作业详情（成绩）」页，不是作答页：
+    # 那里没有可点选项，硬填会 0 题甚至误判，直接跳过。
+    page_now = player.page_text(400)
+    if any(k in page_now for k in ("提交时间", "查看详情", "作业详情", "已批阅", "待批阅")):
+        res.message = f"作业《{item.title}》已提交过（{page_now[:40]}），跳过"
+        res.submitted = True
+        log.info(res.message)
+        return res
+
     items = data.get("items") or []
+    # 详情页的顶部成绩栏会被 .questionLi 误抓进来，按题干特征剔掉
+    junk = ("题量:", "题量：", "满分:", "满分：", "作答时间", "智能分析", "作业详情")
+    items = [
+        it for it in items
+        if not any(k in str(it.get("stem") or "") for k in junk)
+    ]
     res.total = len(items)
     if not items:
         res.message = "作业页没有找到题目节点"
@@ -185,7 +195,13 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
     if cfg.runtime.dry_run:
         res.message += "（演练模式，未提交）"
     elif not cfg.homework.auto_submit:
-        res.message += "；auto_submit=false，只填不交"
+        # 只填 DOM 不点保存，服务端不会有任何记录（页面一关就没了）。
+        # 所以这里至少点「暂时保存」，把答案存成草稿。
+        if total_filled > 0:
+            saved = player.save_draft_page()
+            res.message += f"；已存草稿={saved.get('saved')}（auto_submit=false，未正式提交）"
+        else:
+            res.message += "；没有可填的题，未保存"
     elif total_filled == 0:
         res.message += "；没有可填的题，不提交"
     else:
