@@ -173,6 +173,8 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                     tab=f"L{current_slot() + 1}" if cfg.video.concurrency > 1 else None,
                     show_progress=cfg.video.show_progress and cfg.video.concurrency <= 1,
                     rate_override=rate,
+                    # 同一页面可能挂多个视频，按 objectId 精确定位目标
+                    object_id=str(job.object_id or ""),
                 )
                 last_res = res
                 passed_now = api.check_video_passed(course, chapter, job)

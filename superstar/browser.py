@@ -37,8 +37,14 @@ log = get("browser")
 #         持续记录「历史最大进度」和「是否 ended」，避免把播完误判成停滞。
 JS_WALK = """(()=>{
   const REAL=__RATE__;
+  const TARGET=__TARGET__;       // 目标 objectId，空串表示第一个可见 video
   const DES=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'playbackRate');
   const out=[];
+  function matches(v){
+    if(!TARGET) return true;
+    const s=(v.currentSrc||v.src||'');
+    return s.indexOf(TARGET) >= 0;
+  }
   function hook(v){
     if(!v.__hooked){
       try{
@@ -72,23 +78,33 @@ JS_WALK = """(()=>{
     try{
       const vs=doc.querySelectorAll('video');
       vs.forEach((v,i)=>{
+        let isTarget = false;
+        try{ isTarget = matches(v); }catch(e){}
         try{
-          // 僵死状态：currentTime 有残留值但 duration 还是 0，
-          // readyState 会一直卡在 0。只 load 一次——load() 后 currentTime
-          // 会被进度记忆恢复成原值，不设标记就会反复 load 死循环。
-          if(((v.duration||0) === 0) && (v.currentTime||0) > 0 && !v.__reloaded){
-            v.__reloaded = true;
-            try{ v.load(); }catch(e){}
+          // 非目标 video 一律暂停：同一页多个视频时，同时播放会互相抢带宽、
+          // 播放器还会在其中一个 ended 后卸载元素，导致「video 元素消失」。
+          if(!isTarget){
+            if(!v.paused){ try{ v.pause(); }catch(e){} }
+          }else{
+            // 僵死状态：currentTime 有残留值但 duration 还是 0，
+            // readyState 会一直卡在 0。只 load 一次——load() 后 currentTime
+            // 会被进度记忆恢复成原值，不设标记就会反复 load 死循环。
+            if(((v.duration||0) === 0) && (v.currentTime||0) > 0 && !v.__reloaded){
+              v.__reloaded = true;
+              try{ v.load(); }catch(e){}
+            }
+            v.muted=true; v.volume=0;
+            hook(v); track(v);
+            if(v.paused){ const p=v.play(); if(p&&p.catch) p.catch(()=>{}); }
           }
-          v.muted=true; v.volume=0;
-          hook(v); track(v);
-          if(v.paused){ const p=v.play(); if(p&&p.catch) p.catch(()=>{}); }
         }catch(e){}
-        out.push({p:path+'#'+i, t:Math.round(v.currentTime*10)/10,
-                  d:Math.round((v.duration||0)*10)/10,
-                  max:Math.round((v.__maxT||v.currentTime||0)*10)/10,
-                  ended: !!v.__ended,
-                  r:v.readyState, paused:v.paused, rate:REAL});
+        if(isTarget){
+          out.push({p:path+'#'+i, t:Math.round(v.currentTime*10)/10,
+                    d:Math.round((v.duration||0)*10)/10,
+                    max:Math.round((v.__maxT||v.currentTime||0)*10)/10,
+                    ended: !!v.__ended,
+                    r:v.readyState, paused:v.paused, rate:REAL});
+        }
       });
       doc.querySelectorAll('iframe').forEach((f,i)=>{
         try{ if(f.contentDocument) walk(f.contentDocument, path+'/'+i, depth+1); }catch(e){}
@@ -639,6 +655,7 @@ class VideoPlayer:
         tab: str | None = None,
         show_progress: bool = True,
         rate_override: float | None = None,
+        object_id: str = "",
     ) -> PlayResult:
         res = PlayResult(total=float(duration or 0))
         rate = max(1.0, min(64.0, float(rate_override or self.vcfg.playback_rate)))
@@ -655,7 +672,7 @@ class VideoPlayer:
         while time.time() - t0 < load_to:
             bar.update(f"  {'░' * 28}   0.0%  加载中…  {title[:28]}")
             time.sleep(1.5)
-            state = self._read(play=True, rate=rate)
+            state = self._read(play=True, rate=rate, target=object_id)
             vids = self._parse(state)
             if vids and (
                 max(v.get("ready", 0) for v in vids) >= 2
@@ -679,7 +696,7 @@ class VideoPlayer:
         reloads = 0
         current_rate = rate
         while time.time() < deadline:
-            state = self._read(play=True, rate=current_rate)
+            state = self._read(play=True, rate=current_rate, target=object_id)
             vids = self._parse(state)
             if not vids:
                 stalled += 1
@@ -757,8 +774,10 @@ class VideoPlayer:
         self._eval("(()=>{function w(d){try{d.querySelectorAll('video').forEach(v=>{try{v.pause()}catch(e){}});d.querySelectorAll('iframe').forEach(f=>{try{f.contentDocument&&w(f.contentDocument)}catch(e){}})}catch(e){}}w(document);return 1})()", 3)
         return res
 
-    def _read(self, play: bool, rate: float) -> str:
+    def _read(self, play: bool, rate: float, target: str = "") -> str:
         expr = (JS_WALK if play else JS_STATE).replace("__RATE__", str(rate))
+        if "__TARGET__" in expr:
+            expr = expr.replace("__TARGET__", json.dumps(target or ""))
         return self._eval(expr, budget=8)
 
     # ------------------------------------------------------------------ 文档 ----
