@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass
+from typing import Any
 
 from . import endpoints as ep
 from .ai import AIAnswerer
@@ -28,6 +30,8 @@ class HomeworkItem:
     work_id: str
     title: str
     text: str = ""
+    answer_id: str = ""
+    url: str = ""
 
     def __str__(self) -> str:
         return f"{self.title} (workId={self.work_id})" if self.work_id else self.title
@@ -52,26 +56,34 @@ def list_homeworks(player, cfg: Config, course: Course) -> list[HomeworkItem]:
     out: list[HomeworkItem] = []
     for it in raw_items:
         text = str(it.get("text") or "").strip()
-        if not text or any(h in text for h in NO_WORK_HINTS):
-            continue
         wid = str(it.get("work_id") or "")
         if not wid:
-            m = re.search(r"(\d{6,})", text)
-            wid = m.group(1) if m else ""
-        title = re.split(r"\s{2,}|截止|截止时间|未交|已交|待做|已完成", text)[0].strip()[:60]
-        if cfg.homework.homework_ids and wid and int(wid) not in set(cfg.homework.homework_ids):
             continue
-        out.append(HomeworkItem(work_id=wid, title=title or text[:40], text=text))
+        title = re.split(r"\s{2,}|;|截止|未交|已交|待做|已完成", text)[0].strip()[:60]
+        if cfg.homework.homework_ids and int(wid) not in set(cfg.homework.homework_ids):
+            continue
+        out.append(
+            HomeworkItem(
+                work_id=wid,
+                title=title or text[:40] or f"作业{wid}",
+                text=text,
+                answer_id=str(it.get("answer_id") or ""),
+                url=str(it.get("url") or ""),
+            )
+        )
     log.info("课程《%s》独立作业 %d 条", course.title, len(out))
     return out
 
 
 def homework_url(course: Course, item: HomeworkItem) -> str:
+    """优先用列表里带 answerId/enc 的原始地址，它才是真正的作答入口。"""
+    if item.url and "workId=" in item.url:
+        return item.url
     cpi = course.cpi or course.person_id
     return (
-        f"{ep.MOOC1}/mooc-ans/work/doHomeWorkNew?courseId={course.course_id}"
-        f"&workId={item.work_id}&classId={course.clazz_id}&oldWorkId={item.work_id}"
-        f"&jobid=work-{item.work_id}&api=1&isphone=false&ut=s&cpi={cpi}"
+        f"{ep.MOOC1}/mooc-ans/mooc2/work/task?courseId={course.course_id}"
+        f"&classId={course.clazz_id}&cpi={cpi}&workId={item.work_id}"
+        f"&answerId={item.answer_id}"
     )
 
 
@@ -82,6 +94,13 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
     res = QuizResult()
     if not item.work_id:
         res.message = "没有 workId，跳过"
+        log.warning(res.message)
+        return res
+    if not item.answer_id or item.answer_id == "0":
+        res.message = (
+            f"作业《{item.title}》还没有答题记录（answerId=0），"
+            "需要先在页面上点一次「开始作答」生成，之后才能自动处理"
+        )
         log.warning(res.message)
         return res
 
@@ -136,6 +155,45 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
     res.answered = sum(1 for a in answers if a.value)
     res.accepted = sum(1 for a in answers if a.accepted and a.value)
     res.skipped = res.total - res.accepted
+
+    # ---- 自动填答案：选择题点选项，填空/简答写富文本 ----
+    pairs: list[dict[str, Any]] = []
+    text_pairs: list[dict[str, Any]] = []
+    for a in answers:
+        if not (a.accepted and a.value):
+            continue
+        q = a.question
+        if q.qtype in ("single", "multiple"):
+            pairs.append({"qid": q.qid, "letters": list(a.value)})
+        elif q.qtype == "judge":
+            pairs.append({"qid": q.qid, "letters": [], "match": a.value})
+        elif q.qtype == "fill":
+            # 多空用 ||| 分隔，按顺序填进每个富文本框
+            text_pairs.append({"qid": q.qid, "values": [v for v in a.value.split("|||") if v != ""]})
+        elif q.qtype == "short":
+            text_pairs.append({"qid": q.qid, "values": [a.value]})
+
+    filled = player.fill_answers(pairs) if pairs else {"filled": 0, "details": []}
+    filled_text = player.fill_text_answers(text_pairs) if text_pairs else {"filled": 0, "details": []}
+    total_filled = filled.get("filled", 0) + filled_text.get("filled", 0)
+    res.message = (
+        f"AI 作答 {res.accepted}/{res.total}，"
+        f"已填选择 {filled.get('filled', 0)} 题、填空/简答 {filled_text.get('filled', 0)} 题"
+    )
+
+    # ---- 自动提交 ----
+    if cfg.runtime.dry_run:
+        res.message += "（演练模式，未提交）"
+    elif not cfg.homework.auto_submit:
+        res.message += "；auto_submit=false，只填不交"
+    elif total_filled == 0:
+        res.message += "；没有可填的题，不提交"
+    else:
+        sub = player.submit_page(confirm=True)
+        time.sleep(2)
+        page_now = player.page_text(200)
+        res.submitted = bool(sub.get("confirmed")) or ("已提交" in page_now) or ("提交成功" in page_now)
+        res.message += f"；提交={sub}；页面={page_now[:60]}"
 
     draft_dir = cfg.storage.data_dir / "homework_drafts"
     draft_dir.mkdir(parents=True, exist_ok=True)

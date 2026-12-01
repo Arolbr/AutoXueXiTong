@@ -144,30 +144,41 @@ JS_SCROLL = """(()=>{
   return n;
 })()"""
 
-# 找 work 题目卡片（同时把图片和位置一起带出来，供视觉模型截图）
+# 找题目卡片：章节测验用 .TiMu，作业作答页用 .questionLi，两种都支持
 JS_WORK_PICK = """(()=>{
-  let best=null, bestN=0;
+  let best=null, bestN=0, bestSel='';
+  const CAND=['.TiMu','.questionLi','[class*=questionLi]'];
+  function score(doc){
+    let n=0, sel='';
+    for(const s of CAND){
+      try{
+        const c=doc.querySelectorAll(s).length;
+        if(c>n){ n=c; sel=s; }
+      }catch(e){}
+    }
+    return {n:n, sel:sel};
+  }
   function walk(doc, depth){
     if(depth>5) return;
     try{
-      const t=doc.querySelectorAll('.TiMu');
-      if(t.length>bestN){ bestN=t.length; best=doc; }
+      const sc=score(doc);
+      if(sc.n>bestN){ bestN=sc.n; best=doc; bestSel=sc.sel; }
       doc.querySelectorAll('iframe').forEach(f=>{try{f.contentDocument&&walk(f.contentDocument,depth+1)}catch(e){}});
     }catch(e){}
   }
   walk(document,0);
-  if(!best) return JSON.stringify({n:0});
-  const out={n:bestN, title:'', items:[]};
-  const tt=best.querySelector('.Zy_TItle');
+  if(!best || !bestSel) return JSON.stringify({n:0});
+  const out={n:bestN, sel:bestSel, title:'', items:[]};
+  const tt=best.querySelector('.Zy_TItle') || best.querySelector('.mark_name');
   out.title=(tt&&tt.innerText||'').slice(0,120);
-  [...best.querySelectorAll('.TiMu')].slice(0,80).forEach(el=>{
-    const q={id: el.getAttribute('data')||'', type:'', stem:'', opts:[], imgs:[], rect:null};
-    const title=el.querySelector('.Zy_TItle');
-    const raw=(title?title.innerText:'').replace(/\\s+/g,' ').trim();
-    const m=raw.match(/【(.{1,8})】/);
+  [...best.querySelectorAll(bestSel)].slice(0,80).forEach(el=>{
+    const q={id: el.getAttribute('data')||el.getAttribute('questionid')||el.getAttribute('data-questionid')||'', type:'', stem:'', opts:[], imgs:[], rect:null};
+    const title=el.querySelector('.Zy_TItle') || el.querySelector('.mark_name') || el;
+    const raw=(title.innerText||'').replace(/\\s+/g,' ').trim();
+    const m=raw.match(/【(.{1,8})】/) || raw.match(/\\((.{1,6}题)/);
     q.type=m?m[1]:'';
-    q.stem=raw.replace(/^\\d+\\s*/,'').slice(0,400);
-    el.querySelectorAll('.answerBg,[class*=option],[class*=Option]').forEach(o=>{
+    q.stem=raw.replace(/^\\d+\\s*/,'').slice(0,1200);
+    el.querySelectorAll('.answerBg,[class*=option],[class*=Option],.mark_letter li').forEach(o=>{
       const t=(o.innerText||'').replace(/\\s+/g,' ').trim();
       if(t) q.opts.push(t.slice(0,200));
     });
@@ -638,7 +649,165 @@ class VideoPlayer:
         log.info("文档结束: %s", res.note)
         return res
 
-    # ------------------------------------------------------------------ 作业板块 ----
+    # ------------------------------------------------------------------ 作答/提交 ----
+    def fill_answers(self, pairs: list[dict[str, Any]]) -> dict[str, Any]:
+        """按 [{qid, letters}] 在当前页面点选答案，返回逐题结果。
+
+        作业页结构：div.questionLi[id=question{qid}] > div.answerBg[onclick=addChoice]
+        字母在 span[data="A"]，点完页面自己把答案写进 input#answer{qid}。
+        """
+        if not pairs:
+            return {"filled": 0, "details": []}
+        js = """(()=>{
+          const pairs=__PAIRS__;
+          const details=[];
+          let filled=0;
+          pairs.forEach(p=>{
+            const qid=String(p.qid), letters=(p.letters||[]).map(x=>String(x).toUpperCase());
+            const match=(p.match||'').toString();
+            const q=document.getElementById('question'+qid)
+                   || document.querySelector('.questionLi[data="'+qid+'"]')
+                   || document.querySelector('[data="'+qid+'"]');
+            if(!q){ details.push({qid:qid, ok:false, reason:'题目节点没找到'}); return; }
+            let clicked=0;
+            q.querySelectorAll('.answerBg').forEach(bg=>{
+              const sp=bg.querySelector('span[data]');
+              const letter=sp?(sp.getAttribute('data')||'').trim().toUpperCase():'';
+              const text=(bg.innerText||'').replace(/\\s+/g,' ').trim();
+              const hitLetter = letters.length>0 && letters.includes(letter);
+              const hitText = letters.length===0 && match && text.includes(match);
+              if(hitLetter || hitText){ try{ bg.click(); clicked++; }catch(e){} }
+            });
+            const inp=document.getElementById('answer'+qid);
+            if(clicked>0) filled++;
+            details.push({qid:qid, ok:clicked>0, clicked:clicked,
+                          value: inp?inp.value:null, want: letters.join('')});
+          });
+          return JSON.stringify({filled:filled, details:details});
+        })()"""
+        js = js.replace("__PAIRS__", json.dumps(pairs, ensure_ascii=False))
+        raw = self._eval(js, 25)
+        try:
+            out = json.loads(raw) if raw else {"filled": 0, "details": []}
+        except ValueError:
+            out = {"filled": 0, "details": []}
+        log.info("填写答案: %s 题成功", out.get("filled"))
+        return out if isinstance(out, dict) else {"filled": 0, "details": []}
+
+    def fill_text_answers(self, pairs: list[dict[str, Any]]) -> dict[str, Any]:
+        """填空题 / 简答题：往 UEditor 富文本框里写文本。
+
+        pairs: [{"qid": "...", "values": ["第一空答案", "第二空答案"]}]
+        优先用 UEditor 官方 API，再退到实例数组，最后直接写 iframe body。
+        """
+        if not pairs:
+            return {"filled": 0, "details": []}
+        js = """(()=>{
+          const pairs=__PAIRS__;
+          const details=[];
+          let filled=0;
+
+          function setOne(ed, text){
+            const edId=ed.id||'';
+            // 1) 官方 API：UE.getEditor
+            try{
+              if(window.UE && typeof window.UE.getEditor==='function' && edId){
+                const inst=window.UE.getEditor(edId);
+                if(inst && typeof inst.setContent==='function'){
+                  inst.setContent(text);
+                  try{ inst.fireEvent && inst.fireEvent('contentchange'); }catch(e){}
+                  return 'UE';
+                }
+              }
+            }catch(e){}
+            // 2) 全局实例数组
+            try{
+              const arr=window.UEDITOR_INSTANCES;
+              if(arr && arr.length){
+                for(let i=0;i<arr.length;i++){
+                  const ins=arr[i];
+                  if(ins && ins.container && ins.container.id===edId && ins.setContent){
+                    ins.setContent(text);
+                    return 'instances';
+                  }
+                }
+              }
+            }catch(e){}
+            // 3) 直接写 iframe body
+            try{
+              const f=ed.querySelector('iframe');
+              if(f && f.contentDocument && f.contentDocument.body){
+                f.contentDocument.body.innerHTML=text;
+                return 'iframe';
+              }
+            }catch(e){}
+            return '';
+          }
+
+          pairs.forEach(p=>{
+            const qid=String(p.qid);
+            const values=(p.values||[]).map(v=>String(v));
+            const q=document.getElementById('question'+qid)
+                   || document.querySelector('.TiMu[data="'+qid+'"]')
+                   || document.querySelector('.questionLi[data="'+qid+'"]')
+                   || document.querySelector('[data="'+qid+'"]');
+            if(!q){ details.push({qid:qid, ok:false, reason:'题目节点没找到'}); return; }
+            const editors=[...q.querySelectorAll('.edui-editor')];
+            if(!editors.length){ details.push({qid:qid, ok:false, reason:'没有找到富文本框'}); return; }
+            let done=0;
+            editors.forEach((ed,i)=>{
+              const text=values.length===1 ? values[0] : (values[i]!==undefined?values[i]:'');
+              if(text===undefined || text==='') return;
+              const via=setOne(ed, text);
+              if(via) done++;
+            });
+            if(done>0) filled++;
+            details.push({qid:qid, ok:done>0, editors:editors.length, written:done});
+          });
+          return JSON.stringify({filled:filled, details:details});
+        })()"""
+        js = js.replace("__PAIRS__", json.dumps(pairs, ensure_ascii=False))
+        raw = self._eval(js, 30)
+        try:
+            out = json.loads(raw) if raw else {"filled": 0, "details": []}
+        except ValueError:
+            out = {"filled": 0, "details": []}
+        log.info("填写文本答案: %s 题", out.get("filled"))
+        return out if isinstance(out, dict) else {"filled": 0, "details": []}
+
+    def submit_page(self, confirm: bool = True, wait: float = 3.0) -> dict[str, Any]:
+        """点「提交」。confirm=True 时把后续「确定」弹窗也点掉。"""
+        click_js = """(()=>{
+          const cands=[...document.querySelectorAll('a,button,input[type=button]')];
+          const hit=cands.find(b=>/^(提交|提交作业|交卷|保存并提交)$/.test((b.innerText||b.value||'').trim()))
+                 || cands.find(b=>(b.className||'').toString().includes('completeBtn'));
+          if(!hit) return JSON.stringify({ok:false, reason:'没有提交按钮'});
+          hit.click();
+          return JSON.stringify({ok:true, text:(hit.innerText||hit.value||'').trim()});
+        })()"""
+        raw = self._eval(click_js, 15)
+        log.info("点击提交: %s", raw)
+        result: dict[str, Any] = {"clicked": raw, "confirmed": False}
+        if not confirm:
+            return result
+
+        time.sleep(wait)
+        confirm_js = """(()=>{
+          const cands=[...document.querySelectorAll('a,button,input[type=button],.jb_btn,.bluebtn')];
+          const hit=cands.find(b=>/^(确定|确认|是|提交|继续提交)$/.test((b.innerText||b.value||'').trim()));
+          if(!hit) return JSON.stringify({ok:false, reason:'没有确认按钮'});
+          hit.click();
+          return JSON.stringify({ok:true, text:(hit.innerText||hit.value||'').trim()});
+        })()"""
+        raw2 = self._eval(confirm_js, 15)
+        result["confirmed"] = "true" in str(raw2)
+        log.info("确认弹窗: %s", raw2)
+        time.sleep(2)
+        return result
+
+    def page_text(self, limit: int = 300) -> str:
+        raw = self._eval("(document.body?document.body.innerText:'').replace(/\\s+/g,' ').slice(0,%d)" % limit, 12)
+        return str(raw or "")
     def list_homeworks(self, course_entry_url: str) -> list[dict[str, Any]]:
         """打开课程主页 → 点「作业」→ 从 work/list iframe 里提取作业条目。"""
         log.info("打开作业板块…")
@@ -655,25 +824,23 @@ class VideoPlayer:
         js = """(()=>{
           const out=[];
           const seen=new Set();
-          document.querySelectorAll('li,tr,div').forEach(e=>{
-            const t=(e.innerText||'').replace(/\\s+/g,' ').trim();
-            if(!t || t.length>220 || e.children.length>5) return;
-            if(!/未交|已交|待做|截止|作业名称|提交时间|已批阅|待批阅/.test(t)) return;
-            let wid=e.getAttribute('workid')||e.getAttribute('data-workid')||'';
-            if(!wid){
-              const inner=e.querySelector('[workid],[data-workid]');
-              if(inner) wid=inner.getAttribute('workid')||inner.getAttribute('data-workid')||'';
+          // 作业条目：<li onclick="goTask(this)" data="...workId=xxx&answerId=yyy&enc=zzz">
+          document.querySelectorAll('li[data],div[data],a[data]').forEach(e=>{
+            const d=(e.getAttribute('data')||'').replace(/&amp;/g,'&');
+            if(!/workId=\\d+/.test(d)) return;
+            const mw=d.match(/workId=(\\d+)/);
+            const ma=d.match(/answerId=(\\d+)/);
+            const wid=mw?mw[1]:'';
+            if(!wid || seen.has(wid)) return;
+            seen.add(wid);
+            let txt=(e.innerText||'').replace(/\\s+/g,' ').trim();
+            if(!txt){
+              const lb=e.getAttribute('aria-label')||'';
+              txt=lb.replace(/\\s+/g,' ').trim();
             }
-            if(!wid){
-              const m=t.match(/workId[=:](\\d+)/);
-              if(m) wid=m[1];
-            }
-            const key=t.slice(0,60);
-            if(seen.has(key)) return;
-            seen.add(key);
-            out.push({wid:wid, txt:t.slice(0,180)});
+            out.push({wid:wid, aid:ma?ma[1]:'', url:d, txt:txt.slice(0,180)});
           });
-          return JSON.stringify(out.slice(0,30));
+          return JSON.stringify(out.slice(0,60));
         })()"""
         raw = self.eval_in_frame_containing("作业", js, url_keyword="work/list")
         items: list[dict[str, Any]] = []
@@ -682,7 +849,14 @@ class VideoPlayer:
             if isinstance(data, list):
                 for it in data:
                     if isinstance(it, dict):
-                        items.append({"work_id": str(it.get("wid") or ""), "text": str(it.get("txt") or "")})
+                        items.append(
+                            {
+                                "work_id": str(it.get("wid") or ""),
+                                "answer_id": str(it.get("aid") or ""),
+                                "url": str(it.get("url") or ""),
+                                "text": str(it.get("txt") or ""),
+                            }
+                        )
         except ValueError:
             pass
         log.info("作业条目 %d 条", len(items))
