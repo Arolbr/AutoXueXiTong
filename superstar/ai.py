@@ -42,6 +42,7 @@ class Question:
     images: list[dict[str, Any]] = field(default_factory=list)   # [{src,w,h}]
     rect: dict[str, Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+    score: float = 0.0          # 该小题分值（从题干 "(单选题, 20分)" 解析）
 
     @property
     def has_image(self) -> bool:

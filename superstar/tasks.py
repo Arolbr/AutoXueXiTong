@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .ai import AIAnswerer
-from .api import ChaoxingAPI, Chapter, Course, Job
+from .api import CaptchaBlocked, ChaoxingAPI, Chapter, Course, Job
 from .browser import VideoPlayer
 from .config import Config
 from .logger import get
@@ -118,6 +118,25 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
         try:
             player = get_player(cfg, api)
             url = api.study_url(course, chapter)
+            # 预检：study 页可能被风控 302 到 antispiderShowVerify.ac。
+            # 不先查这个，浏览器会在验证页上干等 45 秒然后报「没找到 video」。
+            try:
+                pre = api.s.get(url, referer="https://mooc1.chaoxing.com/mycourse/studentcourse",
+                                allow_redirects=False)
+                loc = pre.headers.get("Location") or ""
+                if pre.status_code in (301, 302) and "antispider" in loc:
+                    log.warning("study 页被风控拦截（antispider），先解验证码: %s", job.title[:24])
+                    from .captcha import solve as _solve
+
+                    if not _solve(api.s, url):
+                        st.ok = False
+                        st.note = "风控验证码未通过，跳过本任务点"
+                        return st
+                    time.sleep(1.5)
+                    log.info("验证码已过，重新加载 study 页")
+            except Exception as exc:  # noqa: BLE001
+                log.debug("study 页预检失败（忽略）: %s", exc)
+
             base_rate = max(1.0, float(cfg.video.playback_rate))
             if cfg.video.concurrency > 1:
                 # 并发时带宽和 GPU 解码都要对半分，单路倍速必须相应下调，
@@ -334,6 +353,12 @@ def run_chapter(api: ChaoxingAPI, ai: AIAnswerer, cfg: Config, course: Course, c
 
     try:
         jobs = api.get_jobs(course, chapter)
+    except CaptchaBlocked as exc:
+        res.ok = False
+        res.note = str(exc)
+        log.error("⛔ %s", exc)
+        log.error("   程序已停止本课：继续跑只会把未完成章节误记成「没有任务点」。")
+        raise
     except Exception as exc:  # noqa: BLE001
         res.ok = False
         res.note = f"任务点拉取失败: {exc}"

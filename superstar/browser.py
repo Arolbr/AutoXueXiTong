@@ -73,6 +73,13 @@ JS_WALK = """(()=>{
       const vs=doc.querySelectorAll('video');
       vs.forEach((v,i)=>{
         try{
+          // 僵死状态：currentTime 有残留值但 duration 还是 0，
+          // readyState 会一直卡在 0。只 load 一次——load() 后 currentTime
+          // 会被进度记忆恢复成原值，不设标记就会反复 load 死循环。
+          if(((v.duration||0) === 0) && (v.currentTime||0) > 0 && !v.__reloaded){
+            v.__reloaded = true;
+            try{ v.load(); }catch(e){}
+          }
           v.muted=true; v.volume=0;
           hook(v); track(v);
           if(v.paused){ const p=v.play(); if(p&&p.catch) p.catch(()=>{}); }
@@ -197,6 +204,8 @@ JS_WORK_PICK = """(()=>{
     const raw=(title.innerText||'').replace(/\\s+/g,' ').trim();
     const m=raw.match(/【(.{1,8})】/) || raw.match(/\\((.{1,6}题)/);
     q.type=m?m[1]:'';
+    const sm=raw.match(/[（(]\\s*\\d+(?:\\.\\d+)?\\s*分\\s*[)）]/);
+    q.score=sm?parseFloat(sm[0].replace(/[^0-9.]/g,'')):0;
     q.stem=raw.replace(/^\\d+\\s*/,'').slice(0,1200);
     el.querySelectorAll('.answerBg,[class*=option],[class*=Option],.mark_letter li').forEach(o=>{
       const t=(o.innerText||'').replace(/\\s+/g,' ').trim();
@@ -377,8 +386,17 @@ class VideoPlayer:
         self.ws = websocket.create_connection(ws_url, timeout=30, suppress_origin=True)
 
     def _inject_cookies(self) -> None:
+        # 先清空 profile 里残留的旧 cookie。
+        # 旧 cookie 可能带着风控标记，会让 study 页 302 到 antispiderShowVerify，
+        # 表现就是「页面里没找到 video」，而同一 session 的 requests 却是正常的。
+        try:
+            self._send("Network.clearBrowserCookies", {})
+            time.sleep(0.3)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("清空 cookie 失败（忽略）: %s", exc)
         for k, v in self.cookies.items():
             self._send("Network.setCookie", {"name": k, "value": v, "domain": ".chaoxing.com", "path": "/"})
+        time.sleep(0.3)
         time.sleep(1.0)
 
     def _send(self, method: str, params: dict | None = None) -> int:
@@ -639,7 +657,10 @@ class VideoPlayer:
             time.sleep(1.5)
             state = self._read(play=True, rate=rate)
             vids = self._parse(state)
-            if vids and max(v.get("ready", 0) for v in vids) >= 2:
+            if vids and (
+                max(v.get("ready", 0) for v in vids) >= 2
+                or any((v.get("d") or 0) > 0 for v in vids)   # 有 duration 说明元数据已就绪
+            ):
                 found = True
                 log.debug("video 就绪: %s", vids[0])
                 break

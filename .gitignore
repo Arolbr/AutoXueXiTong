@@ -27,3 +27,7 @@ config.ini
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# APK 安装包及 Frida 二进制文件
+data/apk/*.apk
+data/apk/frida-server

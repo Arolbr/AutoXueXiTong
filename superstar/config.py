@@ -214,6 +214,8 @@ class HomeworkCfg:
     homework_ids: list[int] = field(default_factory=list)
     skip_subjective: bool = True
     min_remaining_hours: float = 2.0
+    # 预计得分占总分低于这个比例就不提交（空白题扣分后）
+    min_score_ratio: float = 0.8
 
 
 @dataclass
@@ -385,6 +387,7 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
             homework_ids=_as_int_list(hw.get("homework_ids")),
             skip_subjective=_as_bool(hw.get("skip_subjective"), True),
             min_remaining_hours=_as_float(hw.get("min_remaining_hours"), 2.0),
+            min_score_ratio=_as_float(hw.get("min_score_ratio"), 0.8),
         ),
         network=NetworkCfg(
             proxy=n.get("proxy", "").strip(),

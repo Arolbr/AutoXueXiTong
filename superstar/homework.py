@@ -147,6 +147,7 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
                 options=opts,
                 images=list(it.get("imgs") or []),
                 rect=it.get("rect"),
+                score=float(it.get("score") or 0),
             )
         )
 
@@ -191,9 +192,38 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
         f"已填选择 {filled.get('filled', 0)} 题、填空/简答 {filled_text.get('filled', 0)} 题"
     )
 
+    # ---- 空题扣分预估：答不出来的题按分值扣掉，低于阈值就不交 ----
+    total_score = sum(q.score for q in questions)
+    blank = [a for a in answers if not (a.accepted and a.value)]
+    blank_score = sum(a.question.score for a in blank)
+    expected_score = total_score - blank_score
+    ratio = (expected_score / total_score) if total_score > 0 else 1.0
+    score_blocked = False
+    res.message += f"；预估 {expected_score:.0f}/{total_score:.0f} 分（{ratio:.0%}）"
+
+    if total_score > 0 and ratio < cfg.homework.min_score_ratio:
+        score_blocked = True
+        res.message += (
+            f"；⚠ 空题 {len(blank)} 道共 {blank_score:.0f} 分，"
+            f"预估得分率 {ratio:.0%} < {cfg.homework.min_score_ratio:.0%}，"
+            f"**已阻止提交**（即使 auto_submit=true 也不交）"
+        )
+        log.warning(
+            "作业《%s》空题 %d 道（%s），预估 %d/%d 分（%.0f%%）低于阈值 %.0f%%，不提交",
+            item.title, len(blank),
+            "、".join(f"{a.question.qid}({a.question.score:g}分)" for a in blank[:6]),
+            expected_score, total_score, ratio * 100,
+            cfg.homework.min_score_ratio * 100,
+        )
+
     # ---- 自动提交 ----
     if cfg.runtime.dry_run:
         res.message += "（演练模式，未提交）"
+    elif score_blocked:
+        # 分数不达标时一律不交，只存草稿方便复核
+        if total_filled > 0:
+            saved = player.save_draft_page()
+            res.message += f"；已存草稿={saved.get('saved')}"
     elif not cfg.homework.auto_submit:
         # 只填 DOM 不点保存，服务端不会有任何记录（页面一关就没了）。
         # 所以这里至少点「暂时保存」，把答案存成草稿。

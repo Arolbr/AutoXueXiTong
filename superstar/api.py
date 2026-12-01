@@ -23,6 +23,10 @@ from .logger import get
 log = get("api")
 
 
+class CaptchaBlocked(RuntimeError):
+    """学习通风控拦截（202 + 9010 图片验证码）。"""
+
+
 # ====================================================================== 数据模型 ====
 @dataclass
 class Course:
@@ -503,6 +507,9 @@ class ChaoxingAPI:
         优先解析课程卡片页里的 mArg JSON——它带完整的 type / property.module，
         能区分视频、文档课件、图片课件（insertimage）和测验（work）。
         iframe HTML 作为兜底。
+
+        注意：被风控时接口回 202 + 验证码页，必须当成「被拦截」抛错，
+        不能当成「本章没有任务点」——否则会把没做的章节记成已完成。
         """
         data = self.load_marg(course, chapter)
         if data.get("attachments"):
@@ -522,24 +529,42 @@ class ChaoxingAPI:
             enc=chapter.enc or "",
         )
         ref = self.study_url(course, chapter)
+        captcha_tries = 0
         for url in (ep.CARD_HTML_ANS, ep.CARD_HTML):
-            try:
-                r = self.s.get(url, params=params, referer=ref)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("任务点接口异常 %s: %s", url, exc)
-                continue
-            page = r.text or ""
-            if "<iframe" in page:
-                jobs = self._parse_jobs_html(page)
-                log.debug("iframe 任务点 %d 个", len(jobs))
-                return jobs
-            if page.lstrip().startswith("{"):
+            while True:
                 try:
-                    js = json.loads(page)
-                except ValueError:
-                    continue
-                if isinstance(js, dict):
-                    return self._parse_jobs(js)
+                    r = self.s.get(url, params=params, referer=ref)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("任务点接口异常 %s: %s", url, exc)
+                    break
+                page = r.text or ""
+                # 202 / 验证码页 = 被风控。先试着自动识别验证码，失败才抛错。
+                if r.status_code == 202 or "操作异常" in page or "verifyPng" in page or "ucode" in page:
+                    if captcha_tries < 1:
+                        captcha_tries += 1
+                        log.warning("遇到风控验证码，开始自动识别（失败会请你手动输入）…")
+                        try:
+                            from .captcha import solve
+
+                            if solve(self.s, ref):
+                                log.info("验证码已通过，重试接口")
+                                time.sleep(1.5)
+                                continue
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug("验证码处理异常: %s", exc)
+                    raise CaptchaBlocked(f"章节《{chapter.title}》被学习通风控拦截（9010 验证码）")
+                if "<iframe" in page:
+                    jobs = self._parse_jobs_html(page)
+                    log.debug("iframe 任务点 %d 个", len(jobs))
+                    return jobs
+                if page.lstrip().startswith("{"):
+                    try:
+                        js = json.loads(page)
+                    except ValueError:
+                        break
+                    if isinstance(js, dict):
+                        return self._parse_jobs(js)
+                break
         log.warning("章节《%s》未取到任务点", chapter.title)
         return []
 
