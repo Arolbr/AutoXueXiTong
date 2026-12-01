@@ -1,0 +1,9 @@
+requests>=2.31
+lxml>=5.0
+rich>=13.0
+cryptography>=41.0
+websocket-client>=1.7
+pillow>=10.0
+numpy>=1.24
+# 本地 OCR（可选但强烈推荐：截图转文字，绕过学习通字体混淆）
+rapidocr-onnxruntime>=1.2

@@ -1,0 +1,880 @@
+"""视频播放引擎：用本机 Chrome + CDP 真实播放，让学习通自己上报进度。
+
+为什么要用浏览器：
+    新版 mooc1 的进度接口是 `/mooc-ans/multimedia/log/a/{uid}/{dtoken}`，
+    服务端会校验「该 dtoken 是否处于真实播放会话」，纯 requests 直接调返回
+    403 code=5。实测在 Chrome 里播放时上报全部 200。
+
+实现：启动一次 Chrome（headless 或 headful），每个视频打开对应的
+studentstudy 页面，递归进入 iframe 找到 <video>，设置倍速并播放，
+轮询 currentTime 直到播完，然后关页面。
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import requests
+import websocket
+
+from .config import Config
+from .logger import get
+
+log = get("browser")
+
+# 递归进入 iframe，播放所有 <video>，返回每个 video 的状态
+# 关键 1：学习通播放器检测 playbackRate>2 就限流（进度不走），所以对外谎报 1，
+#         底层用真倍速解码。实测 16x 服务端照收，32x 受视频缓冲限制。
+# 关键 2：高倍速下采样会跨过片尾（8x 每 6 秒 = 48 秒进度），所以用 timeupdate
+#         持续记录「历史最大进度」和「是否 ended」，避免把播完误判成停滞。
+JS_WALK = """(()=>{
+  const REAL=__RATE__;
+  const DES=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'playbackRate');
+  const out=[];
+  function hook(v){
+    if(!v.__hooked){
+      try{
+        Object.defineProperty(v,'playbackRate',{
+          configurable:true,
+          get(){ return 1; },
+          set(x){ try{ DES.set.call(v, REAL); }catch(e){} }
+        });
+        v.__hooked=true;
+      }catch(e){}
+    }
+    try{ DES.set.call(v, REAL); }catch(e){}
+  }
+  function track(v){
+    if(v.__tracked) return;
+    v.__tracked=true;
+    v.__maxT=0;
+    v.__ended=false;
+    try{
+      v.addEventListener('timeupdate', function(){
+        if(v.currentTime > v.__maxT) v.__maxT = v.currentTime;
+      });
+      v.addEventListener('ended', function(){ v.__ended = true; });
+      v.addEventListener('seeking', function(){
+        if(v.currentTime > v.__maxT) v.__maxT = v.currentTime;
+      });
+    }catch(e){}
+  }
+  function walk(doc, path, depth){
+    if(depth>5) return;
+    try{
+      const vs=doc.querySelectorAll('video');
+      vs.forEach((v,i)=>{
+        try{
+          v.muted=true; v.volume=0;
+          hook(v); track(v);
+          if(v.paused){ const p=v.play(); if(p&&p.catch) p.catch(()=>{}); }
+        }catch(e){}
+        out.push({p:path+'#'+i, t:Math.round(v.currentTime*10)/10,
+                  d:Math.round((v.duration||0)*10)/10,
+                  max:Math.round((v.__maxT||v.currentTime||0)*10)/10,
+                  ended: !!v.__ended,
+                  r:v.readyState, paused:v.paused, rate:REAL});
+      });
+      doc.querySelectorAll('iframe').forEach((f,i)=>{
+        try{ if(f.contentDocument) walk(f.contentDocument, path+'/'+i, depth+1); }catch(e){}
+      });
+    }catch(e){}
+  }
+  walk(document,'root',0);
+  return JSON.stringify(out);
+})()"""
+
+JS_STATE = """(()=>{
+  const out=[];
+  function walk(doc, path, depth){
+    if(depth>5) return;
+    try{
+      doc.querySelectorAll('video').forEach((v,i)=>{
+        out.push({p:path+'#'+i, t:Math.round(v.currentTime*10)/10,
+                  d:Math.round((v.duration||0)*10)/10, paused:v.paused, r:v.readyState});
+      });
+      doc.querySelectorAll('iframe').forEach((f,i)=>{
+        try{ if(f.contentDocument) walk(f.contentDocument, path+'/'+i, depth+1); }catch(e){}
+      });
+    }catch(e){}
+  }
+  walk(document,'root',0);
+  return JSON.stringify(out);
+})()"""
+
+# 切到「文档/PDF/课件」卡片
+JS_OPEN_DOC = """(()=>{
+  let clicked=0;
+  const want=/文档|PDF|pdf|课件|阅读|资料/;
+  document.querySelectorAll('.tabtags span,.posCatalog_select,a,li,span').forEach(e=>{
+    const t=(e.innerText||'').trim();
+    if(t && t.length<12 && want.test(t)){ try{ e.click(); clicked++; }catch(x){} }
+  });
+  return clicked;
+})()"""
+
+# 递归滚动所有可滚动容器，模拟真实阅读/翻页
+JS_SCROLL = """(()=>{
+  let n=0;
+  function walk(doc, depth){
+    if(depth>5) return;
+    try{
+      const cands=[doc.scrollingElement, doc.documentElement, doc.body,
+        ...doc.querySelectorAll('.pdfViewer,.scrollDiv,.viewerContainer,.pdf-container,[class*=scroll],[class*=viewer]')];
+      cands.forEach(el=>{
+        try{ if(el && el.scrollBy){ el.scrollBy(0, 450); n++; } }catch(e){}
+      });
+      doc.querySelectorAll('.next,.nextPage,.pdf-next,[class*=nextPage],.turn-next').forEach(b=>{
+        try{ b.click(); n++; }catch(e){}
+      });
+      doc.querySelectorAll('iframe').forEach(f=>{
+        try{ if(f.contentDocument) walk(f.contentDocument, depth+1); }catch(e){}
+      });
+    }catch(e){}
+  }
+  walk(document,0);
+  return n;
+})()"""
+
+# 找 work 题目卡片（同时把图片和位置一起带出来，供视觉模型截图）
+JS_WORK_PICK = """(()=>{
+  let best=null, bestN=0;
+  function walk(doc, depth){
+    if(depth>5) return;
+    try{
+      const t=doc.querySelectorAll('.TiMu');
+      if(t.length>bestN){ bestN=t.length; best=doc; }
+      doc.querySelectorAll('iframe').forEach(f=>{try{f.contentDocument&&walk(f.contentDocument,depth+1)}catch(e){}});
+    }catch(e){}
+  }
+  walk(document,0);
+  if(!best) return JSON.stringify({n:0});
+  const out={n:bestN, title:'', items:[]};
+  const tt=best.querySelector('.Zy_TItle');
+  out.title=(tt&&tt.innerText||'').slice(0,120);
+  [...best.querySelectorAll('.TiMu')].slice(0,80).forEach(el=>{
+    const q={id: el.getAttribute('data')||'', type:'', stem:'', opts:[], imgs:[], rect:null};
+    const title=el.querySelector('.Zy_TItle');
+    const raw=(title?title.innerText:'').replace(/\\s+/g,' ').trim();
+    const m=raw.match(/【(.{1,8})】/);
+    q.type=m?m[1]:'';
+    q.stem=raw.replace(/^\\d+\\s*/,'').slice(0,400);
+    el.querySelectorAll('.answerBg,[class*=option],[class*=Option]').forEach(o=>{
+      const t=(o.innerText||'').replace(/\\s+/g,' ').trim();
+      if(t) q.opts.push(t.slice(0,200));
+    });
+    el.querySelectorAll('img').forEach(im=>{
+      const src=im.currentSrc||im.src||'';
+      if(src) q.imgs.push({src:src.slice(0,300), w:im.naturalWidth||0, h:im.naturalHeight||0});
+    });
+    const r=el.getBoundingClientRect();
+    if(r && r.width>0) q.rect={x:Math.round(r.left), y:Math.round(r.top),
+                               w:Math.round(r.width), h:Math.round(r.height)};
+    out.items.push(q);
+  });
+  return JSON.stringify(out);
+})()"""
+
+
+@dataclass
+class PlayResult:
+    ok: bool = False
+    played: float = 0.0
+    total: float = 0.0
+    note: str = ""
+
+
+def _render_bar(cur: float, dur: float, rate: float, title: str = "", width: int = 28) -> str:
+    """一行进度条： ███████░░░░░ 62.3%  198/317s 8x  视频标题 """
+    pct = (cur / dur * 100.0) if dur > 0 else 0.0
+    pct = max(0.0, min(100.0, pct))
+    filled = int(round(pct / 100.0 * width))
+    bar = "█" * filled + "░" * (width - filled)
+    name = (title[:28] + "…") if len(title) > 29 else title
+    return f"  {bar} {pct:5.1f}%  {cur:4.0f}/{dur:.0f}s  {rate:>4.1f}x  {name}"
+
+
+class _ProgressLine:
+    """终端里原地刷新的单行进度条（Windows 也稳）。"""
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = enabled
+        self._last = ""
+
+    def update(self, text: str) -> None:
+        if not self.enabled:
+            return
+        self._last = text
+        try:
+            sys.stdout.write("\r" + text.ljust(96))
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def clear(self) -> None:
+        if not self.enabled or not self._last:
+            return
+        try:
+            sys.stdout.write("\r" + " " * 96 + "\r")
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        self._last = ""
+
+
+class VideoPlayer:
+    """一个可复用多次播放的 Chrome 实例。"""
+
+    def __init__(
+        self,
+        cfg: Config,
+        cookies: dict[str, str],
+        port: int | None = None,
+        profile_dir: Path | None = None,
+        label: str = "",
+    ):
+        self.cfg = cfg
+        self.vcfg = cfg.video
+        self.cookies = cookies
+        self.proc: subprocess.Popen | None = None
+        self.ws: websocket.WebSocket | None = None
+        self.tab_id: str = ""
+        self._mid = 0
+        self._port = port or self.vcfg.port
+        self._profile = Path(profile_dir) if profile_dir else Path(self.vcfg.profile_dir)
+        self.label = label
+
+    # ------------------------------------------------------------------ 生命周期 ----
+    def __enter__(self) -> "VideoPlayer":
+        self.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def start(self) -> None:
+        if self.ws is not None:
+            return
+        chrome = self.vcfg.chrome_path
+        if not Path(chrome).exists():
+            for cand in (
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ):
+                if Path(cand).exists():
+                    chrome = cand
+                    break
+        if not Path(chrome).exists():
+            raise RuntimeError("找不到 Chrome/Edge，可在 config.ini [video] chrome_path 指定路径")
+
+        profile = self._profile
+        profile.mkdir(parents=True, exist_ok=True)
+        args = [
+            chrome,
+            f"--remote-debugging-port={self._port}",
+            "--remote-allow-origins=*",
+            f"--user-data-dir={profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--autoplay-policy=no-user-gesture-required",
+            "--mute-audio",
+            "--disable-blink-features=AutomationControlled",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--window-size=1280,800",
+            "about:blank",
+        ]
+        if self.vcfg.headless:
+            args.insert(1, "--headless=new")
+
+        log.info("启动浏览器 (%s)...", "headless" if self.vcfg.headless else "有窗口")
+        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not self._wait_devtools():
+            raise RuntimeError("Chrome DevTools 未就绪，端口被占用或启动失败")
+        self._open_tab()
+        self._inject_cookies()
+
+    def close(self) -> None:
+        try:
+            if self.ws is not None:
+                self.ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self.ws = None
+        if self.proc is not None and not self.vcfg.keep_open:
+            try:
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                    )
+                else:
+                    self.proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+            self.proc = None
+
+    # ------------------------------------------------------------------ CDP 基础 ----
+    def _wait_devtools(self, timeout: int = 30) -> bool:
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            try:
+                if requests.get(f"http://127.0.0.1:{self._port}/json/version", timeout=2).ok:
+                    return True
+            except requests.RequestException:
+                pass
+            time.sleep(0.4)
+        return False
+
+    def _open_tab(self) -> None:
+        self.cookies  # noqa: B018
+        try:
+            tab = requests.put(f"http://127.0.0.1:{self._port}/json/new?about:blank", timeout=6).json()
+            self.tab_id = tab.get("id", "")
+            ws_url = tab["webSocketDebuggerUrl"]
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"新建标签页失败: {exc}") from exc
+        self.ws = websocket.create_connection(ws_url, timeout=30, suppress_origin=True)
+
+    def _inject_cookies(self) -> None:
+        for k, v in self.cookies.items():
+            self._send("Network.setCookie", {"name": k, "value": v, "domain": ".chaoxing.com", "path": "/"})
+        time.sleep(1.0)
+
+    def _send(self, method: str, params: dict | None = None) -> int:
+        assert self.ws is not None
+        self._mid += 1
+        self.ws.send(json.dumps({"id": self._mid, "method": method, "params": params or {}}))
+        return self._mid
+
+    def _eval(self, expr: str, budget: float = 14.0) -> str:
+        assert self.ws is not None
+        i = self._send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+        t0 = time.time()
+        while time.time() - t0 < budget:
+            try:
+                self.ws.settimeout(1.5)
+                raw = self.ws.recv()
+            except Exception:  # noqa: BLE001
+                continue
+            if not raw:
+                continue
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            if m.get("id") == i:
+                res = m.get("result", {}).get("result", {})
+                if "value" in res:
+                    return str(res["value"])
+                return ""
+        return ""
+
+    def _navigate(self, url: str) -> None:
+        self._send("Network.enable")
+        self._send("Page.enable")
+        self._send("Runtime.enable")
+        self._send("Page.navigate", {"url": url})
+
+    # ------------------------------------------------------------------ 跨域 frame ----
+    def _call(self, method: str, params: dict | None = None, budget: float = 10.0) -> dict[str, Any]:
+        """发一条 CDP 命令并等它的响应（丢弃事件）。"""
+        assert self.ws is not None
+        i = self._send(method, params)
+        t0 = time.time()
+        while time.time() - t0 < budget:
+            try:
+                self.ws.settimeout(1.2)
+                raw = self.ws.recv()
+            except Exception:  # noqa: BLE001
+                continue
+            if not raw:
+                continue
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                continue
+            if m.get("id") == i:
+                return m
+        return {}
+
+    def frame_texts(self) -> list[tuple[str, str]]:
+        """遍历所有 frame（含跨域 iframe），返回 [(url, innerText)]。"""
+        tree = self._call("Page.getFrameTree", {}, 8).get("result", {}).get("frameTree", {})
+        frames: list[dict[str, Any]] = []
+
+        def collect(node: dict[str, Any]) -> None:
+            frames.append(node.get("frame", {}))
+            for ch in node.get("childFrames", []) or []:
+                collect(ch)
+
+        if tree:
+            collect(tree)
+
+        out: list[tuple[str, str]] = []
+        for fr in frames:
+            fid = fr.get("id")
+            if not fid:
+                continue
+            ctx = self._call("Page.createIsolatedWorld", {"frameId": fid, "grantUniveralAccess": True}, 6)
+            ctx_id = ctx.get("result", {}).get("executionContextId")
+            if not ctx_id:
+                continue
+            r = self._call(
+                "Runtime.evaluate",
+                {
+                    "contextId": ctx_id,
+                    "expression": "(document.body?document.body.innerText:'').replace(/\\s+/g,' ').slice(0,6000)",
+                    "returnByValue": True,
+                },
+                10,
+            )
+            txt = r.get("result", {}).get("result", {}).get("value") or ""
+            out.append((fr.get("url", ""), str(txt)))
+        return out
+
+    def eval_in_frame_containing(self, keyword: str, expr: str, url_keyword: str = "") -> str:
+        """在「URL 含 url_keyword」或「innerText 含 keyword」的那个 frame 里执行表达式。"""
+        tree = self._call("Page.getFrameTree", {}, 8).get("result", {}).get("frameTree", {})
+        frames: list[dict[str, Any]] = []
+
+        def collect(node: dict[str, Any]) -> None:
+            frames.append(node.get("frame", {}))
+            for ch in node.get("childFrames", []) or []:
+                collect(ch)
+
+        if tree:
+            collect(tree)
+
+        for fr in frames:
+            fid = fr.get("id")
+            url = fr.get("url", "") or ""
+            if not fid:
+                continue
+            if url_keyword and url_keyword not in url:
+                continue
+            ctx = self._call("Page.createIsolatedWorld", {"frameId": fid, "grantUniveralAccess": True}, 6)
+            ctx_id = ctx.get("result", {}).get("executionContextId")
+            if not ctx_id:
+                continue
+            if keyword:
+                probe = self._call(
+                    "Runtime.evaluate",
+                    {"contextId": ctx_id, "expression": "document.body?document.body.innerText.slice(0,3000):''",
+                     "returnByValue": True},
+                    8,
+                )
+                txt = str(probe.get("result", {}).get("result", {}).get("value") or "")
+                if keyword not in txt:
+                    continue
+            r = self._call(
+                "Runtime.evaluate",
+                {"contextId": ctx_id, "expression": expr, "returnByValue": True, "awaitPromise": True},
+                15,
+            )
+            val = r.get("result", {}).get("result", {}).get("value")
+            if val is not None:
+                return str(val)
+        return ""
+
+    # ------------------------------------------------------------------ 播放 ----
+    def play(
+        self,
+        study_url: str,
+        duration: int,
+        title: str = "",
+        *,
+        tab: str | None = None,
+        show_progress: bool = True,
+        rate_override: float | None = None,
+    ) -> PlayResult:
+        res = PlayResult(total=float(duration or 0))
+        rate = max(1.0, min(64.0, float(rate_override or self.vcfg.playback_rate)))
+        bar = _ProgressLine(show_progress)
+
+        log.info("浏览器播放: %s  (时长 %ds, %sx)%s", title[:40], duration, rate, f" [标签 {tab}]" if tab else "")
+        self._navigate(study_url)
+
+        # 1) 等待 video 出现（1.5 秒一轮，readyState>=2 才算能播）
+        #    并发时页面加载更慢，加载窗口相应放宽
+        load_to = self.vcfg.load_timeout * (1.6 if self.cfg.video.concurrency > 1 else 1.0)
+        t0 = time.time()
+        found = False
+        while time.time() - t0 < load_to:
+            bar.update(f"  {'░' * 28}   0.0%  加载中…  {title[:28]}")
+            time.sleep(1.5)
+            state = self._read(play=True, rate=rate)
+            vids = self._parse(state)
+            if vids and max(v.get("ready", 0) for v in vids) >= 2:
+                found = True
+                log.debug("video 就绪: %s", vids[0])
+                break
+        if not found:
+            bar.clear()
+            res.note = "页面里没找到 video（可能本节没有视频任务点或加载超时）"
+            log.warning(res.note)
+            return res
+
+        # 2) 轮询播放进度
+        #    deadline 只在「完全没进展」时推进：有进展就续命，防止降速后误判超时
+        idle_grace = max(180.0, (res.total or 600) / max(1.0, rate) * 0.6 + 120)
+        deadline = time.time() + idle_grace
+        last_t = 0.0
+        stalled = 0
+        reloads = 0
+        current_rate = rate
+        while time.time() < deadline:
+            state = self._read(play=True, rate=current_rate)
+            vids = self._parse(state)
+            if not vids:
+                stalled += 1
+                # 双路并发时播放器偶尔销毁重建 video 元素，先等它回来
+                if stalled in (3, 8):
+                    log.debug("第 %d 次没找到 video，重新导航并等待", stalled)
+                    try:
+                        self._navigate(study_url)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # 重新给它一个加载窗口
+                    for _ in range(8):
+                        time.sleep(2)
+                        if self._parse(self._read(play=True, rate=current_rate)):
+                            stalled = 0
+                            break
+                    continue
+                time.sleep(3)
+                if stalled > 14:
+                    res.note = "video 元素消失（重试 14 次仍无）"
+                    break
+                continue
+
+            cur = max(v["t"] for v in vids)
+            mx = max(v.get("max", v["t"]) for v in vids)
+            ended = any(v.get("ended") for v in vids)
+            dur = max((v["d"] or 0) for v in vids) or res.total
+            res.total = dur or res.total
+            res.played = mx
+
+            # 完成判定用「历史最大进度」和 ended 事件，不依赖当前帧
+            if ended or (dur > 0 and mx >= max(1.0, dur - 3)):
+                res.ok = True
+                res.note = f"播放完成 {mx:.0f}/{dur:.0f}s @{current_rate}x"
+                break
+
+            if mx <= last_t + 0.2:
+                stalled += 1
+            else:
+                stalled = 0
+                last_t = mx
+                # 有进展就重置空闲计时，慢一点也让它跑完
+                deadline = time.time() + idle_grace
+
+            # 倍速太高导致缓冲跟不上 → 自动降一半，降速后给缓冲一点时间
+            if stalled >= 3 and current_rate > 2:
+                current_rate = max(2.0, current_rate / 2)
+                stalled = 0
+                log.warning("进度停滞，倍速自动降到 %sx 等缓冲", current_rate)
+                time.sleep(6)
+                continue
+            if stalled >= 6 and current_rate > 1.25:
+                current_rate = max(1.25, current_rate / 2)
+                stalled = 0
+                log.warning("仍然停滞，倍速降到 %sx", current_rate)
+                time.sleep(8)
+                continue
+
+            # 只有 video 元素彻底没了才重载（重载会丢未上报的进度）
+            if stalled >= 25 and reloads < 1:
+                reloads += 1
+                res.note = f"长时间无进展（{cur:.0f}s），重载一次"
+                log.warning(res.note)
+                self._navigate(study_url)
+                stalled = 0
+                time.sleep(10)
+            time.sleep(2)
+            bar.update(_render_bar(mx, dur, current_rate, title))
+
+        bar.clear()
+        if not res.ok:
+            res.note = res.note or f"未播完，停在 {res.played:.0f}/{res.total:.0f}s"
+        log.info("播放结束: %s", res.note)
+        # 停掉播放，避免下一节还在响
+        self._eval("(()=>{function w(d){try{d.querySelectorAll('video').forEach(v=>{try{v.pause()}catch(e){}});d.querySelectorAll('iframe').forEach(f=>{try{f.contentDocument&&w(f.contentDocument)}catch(e){}})}catch(e){}}w(document);return 1})()", 3)
+        return res
+
+    def _read(self, play: bool, rate: float) -> str:
+        expr = (JS_WALK if play else JS_STATE).replace("__RATE__", str(rate))
+        return self._eval(expr, budget=8)
+
+    # ------------------------------------------------------------------ 文档 ----
+    def read_document(self, study_url: str, seconds: int = 60, title: str = "") -> PlayResult:
+        """打开文档任务点并模拟阅读：切卡片 + 周期滚动/翻页，让网页自己上报时长。"""
+        res = PlayResult(total=float(seconds))
+        log.info("浏览器阅读: %s (停留 %ds)", title[:40], seconds)
+        self._navigate(study_url)
+        time.sleep(10)
+        clicked = self._eval(JS_OPEN_DOC, 6)
+        log.debug("文档卡片点击次数: %s", clicked)
+        time.sleep(4)
+
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            n = self._eval(JS_SCROLL, 6)
+            log.debug("滚动事件 %s", n)
+            time.sleep(6)
+
+        res.ok = True
+        res.played = round(time.time() - t0, 1)
+        res.note = f"文档停留 {res.played:.0f}s，网页已自行上报阅读进度"
+        log.info("文档结束: %s", res.note)
+        return res
+
+    # ------------------------------------------------------------------ 作业板块 ----
+    def list_homeworks(self, course_entry_url: str) -> list[dict[str, Any]]:
+        """打开课程主页 → 点「作业」→ 从 work/list iframe 里提取作业条目。"""
+        log.info("打开作业板块…")
+        self._navigate(course_entry_url)
+        time.sleep(14)
+        self._eval(
+            "(()=>{const a=[...document.querySelectorAll('li,a')]"
+            ".filter(e=>/^作业$/.test((e.innerText||'').trim()));"
+            "if(a[0])a[0].click();return a.length})()",
+            6,
+        )
+        time.sleep(10)
+
+        js = """(()=>{
+          const out=[];
+          const seen=new Set();
+          document.querySelectorAll('li,tr,div').forEach(e=>{
+            const t=(e.innerText||'').replace(/\\s+/g,' ').trim();
+            if(!t || t.length>220 || e.children.length>5) return;
+            if(!/未交|已交|待做|截止|作业名称|提交时间|已批阅|待批阅/.test(t)) return;
+            let wid=e.getAttribute('workid')||e.getAttribute('data-workid')||'';
+            if(!wid){
+              const inner=e.querySelector('[workid],[data-workid]');
+              if(inner) wid=inner.getAttribute('workid')||inner.getAttribute('data-workid')||'';
+            }
+            if(!wid){
+              const m=t.match(/workId[=:](\\d+)/);
+              if(m) wid=m[1];
+            }
+            const key=t.slice(0,60);
+            if(seen.has(key)) return;
+            seen.add(key);
+            out.push({wid:wid, txt:t.slice(0,180)});
+          });
+          return JSON.stringify(out.slice(0,30));
+        })()"""
+        raw = self.eval_in_frame_containing("作业", js, url_keyword="work/list")
+        items: list[dict[str, Any]] = []
+        try:
+            data = json.loads(raw) if raw else []
+            if isinstance(data, list):
+                for it in data:
+                    if isinstance(it, dict):
+                        items.append({"work_id": str(it.get("wid") or ""), "text": str(it.get("txt") or "")})
+        except ValueError:
+            pass
+        log.info("作业条目 %d 条", len(items))
+        return items
+
+    def extract_work(self, study_url: str) -> dict[str, Any]:
+        """打开 study 页并进入测验卡片，把题目 DOM 抓成结构化数据。"""
+        self._navigate(study_url)
+        time.sleep(14)
+        self._eval(
+            "(()=>{document.querySelectorAll('.tabtags span,.posCatalog_select').forEach((e,i)=>{if(i<3)e.click()});return 1})()",
+            5,
+        )
+        time.sleep(5)
+        raw = self._eval(JS_WORK_PICK, 20)
+        try:
+            data = json.loads(raw) if raw else {"n": 0}
+        except ValueError:
+            data = {"n": 0}
+        if not isinstance(data, dict):
+            data = {"n": 0}
+        log.info("页面提取到 %s 道题", data.get("n"))
+        return data
+
+    # ------------------------------------------------------------------ 截图 ----
+    def screenshot_question(self, index: int) -> str:
+        """精确截取第 index 道题（按 iframe 层级递归算绝对坐标）。
+
+        整屏截图会把相邻题一起截进来，OCR 会把别的题的选项读成本题答案，
+        所以这里用 clip 精确裁到题目边界。
+        """
+        pick = """(async()=>{
+          let best=null, bestN=0;
+          function walk(doc, depth){
+            if(depth>5) return;
+            try{
+              const t=doc.querySelectorAll('.TiMu');
+              if(t.length>bestN){ bestN=t.length; best=doc; }
+              doc.querySelectorAll('iframe').forEach(f=>{try{f.contentDocument&&walk(f.contentDocument,depth+1)}catch(e){}});
+            }catch(e){}
+          }
+          walk(document,0);
+          if(!best) return '';
+          const el=[...best.querySelectorAll('.TiMu')][__IDX__];
+          if(!el) return '';
+          try{ el.scrollIntoView({block:'start'}); }catch(e){}
+
+          // 题图常是懒加载：先滚进视口，等 img.complete 或 3 秒超时
+          const imgs=[...el.querySelectorAll('img')];
+          if(imgs.length){
+            await Promise.all(imgs.map(im=>{
+              if(im.complete && im.naturalWidth>0) return 1;
+              return new Promise(res=>{
+                let done=false;
+                const fin=()=>{ if(!done){ done=true; res(1);} };
+                im.addEventListener('load', fin, {once:true});
+                im.addEventListener('error', fin, {once:true});
+                setTimeout(fin, 3000);
+              });
+            }));
+          }
+          await new Promise(r=>setTimeout(r, 250));
+
+          // 递归把 iframe 偏移累加到顶层视口坐标
+          function absRect(node){
+            const r=node.getBoundingClientRect();
+            let x=r.left, y=r.top, w=node.ownerDocument.defaultView;
+            let guard=0;
+            while(w && guard++<8){
+              try{
+                const fe=w.frameElement;
+                if(!fe) break;
+                const fr=fe.getBoundingClientRect();
+                x+=fr.left; y+=fr.top;
+                w=w.parent;
+              }catch(e){ break; }
+            }
+            // 关键：取最外层窗口的滚动量，不是当前 iframe 的
+            let root=node.ownerDocument.defaultView;
+            let g2=0;
+            while(root && root.parent && root.parent!==root && g2++<8){
+              try{ root=root.parent; }catch(e){ break; }
+            }
+            let sx=0, sy=0;
+            try{ sx=root.scrollX||0; sy=root.scrollY||0; }catch(e){}
+            return {x:x+sx, y:y+sy, w:r.width, h:r.height};
+          }
+
+          const a=absRect(el);
+          return JSON.stringify({x:Math.round(a.x), y:Math.round(a.y),
+                                 w:Math.round(a.w), h:Math.round(a.h)});
+        })()"""
+        raw = self._eval(pick.replace("__IDX__", str(index)), 10)
+        if not raw:
+            log.debug("第 %d 题定位失败", index + 1)
+            return ""
+        try:
+            rect = json.loads(raw)
+        except ValueError:
+            return ""
+        w = int(rect.get("w", 0))
+        h = int(rect.get("h", 0))
+        if w < 30 or h < 20:
+            return ""
+        resp = self._call(
+            "Page.captureScreenshot",
+            {
+                "format": "png",
+                "clip": {
+                    "x": max(0, int(rect.get("x", 0))),
+                    "y": max(0, int(rect.get("y", 0))),
+                    "width": min(2400, w),
+                    "height": min(6000, h),
+                    "scale": 1,
+                },
+            },
+            25,
+        )
+        data = resp.get("result", {}).get("data", "")
+        if data:
+            log.debug("第 %d 题裁剪截图 %dx%d %d KB", index + 1, w, h, len(data) // 1024)
+        return str(data)
+
+    def click_submit(self, confirm_times: int = 2) -> bool:
+        js_first = """(()=>{
+          let hit=0;
+          function walk(doc, depth){
+            if(depth>5) return;
+            try{
+              doc.querySelectorAll('a,button,input[type=button]').forEach(b=>{
+                const t=(b.innerText||b.value||'').trim();
+                if(/^提交$|^提交作业$|^交卷$/.test(t)){ try{ b.click(); hit++; }catch(e){} }
+              });
+              doc.querySelectorAll('iframe').forEach(f=>{try{f.contentDocument&&walk(f.contentDocument,depth+1)}catch(e){}});
+            }catch(e){}
+          }
+          walk(document,0);
+          return hit;
+        })()"""
+        js_ok = """(()=>{
+          let hit=0;
+          function walk(doc, depth){
+            if(depth>5) return;
+            try{
+              doc.querySelectorAll('a,button,input[type=button]').forEach(b=>{
+                const t=(b.innerText||b.value||'').trim();
+                if(/^(确定|确认|是|提交)$/.test(t)){ try{ b.click(); hit++; }catch(e){} }
+              });
+              doc.querySelectorAll('iframe').forEach(f=>{try{f.contentDocument&&walk(f.contentDocument,depth+1)}catch(e){}});
+            }catch(e){}
+          }
+          walk(document,0);
+          return hit;
+        })()"""
+        n = self._eval(js_first, 6)
+        log.info("点击提交: %s", n)
+        time.sleep(2)
+        for _ in range(max(0, confirm_times)):
+            m = self._eval(js_ok, 5)
+            log.debug("确认弹窗点击: %s", m)
+            time.sleep(1.5)
+        return bool(n)
+
+    @staticmethod
+    def _parse(state: str) -> list[dict[str, Any]]:
+        if not state:
+            return []
+        try:
+            data = json.loads(state)
+        except ValueError:
+            return []
+        if not isinstance(data, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for d in data:
+            if not isinstance(d, dict):
+                continue
+            try:
+                out.append(
+                    {
+                        "t": float(d.get("t") or 0),
+                        "d": float(d.get("d") or 0),
+                        "max": float(d.get("max") or d.get("t") or 0),
+                        "ended": bool(d.get("ended")),
+                        "paused": bool(d.get("paused")),
+                        "ready": int(d.get("r") or 0),
+                    }
+                )
+            except (TypeError, ValueError):
+                continue
+        return out
+
+
+def random_wait(lo: float, hi: float) -> None:
+    time.sleep(random.uniform(max(0.0, lo), max(lo + 0.1, hi)))

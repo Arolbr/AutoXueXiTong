@@ -1,0 +1,33 @@
+{
+  "started_at": "2026-12-01 13:56:34",
+  "finished_at": "2026-12-01 15:38:02",
+  "username": "18387786575",
+  "dry_run": false,
+  "totals": {
+    "chapters_total": 50,
+    "chapters_done": 8,
+    "video_done": 8,
+    "doc_done": 0,
+    "quiz_done": 0,
+    "quiz_submitted": 0,
+    "homework_submitted": 0
+  },
+  "courses": [
+    {
+      "title": "大数据统计基础",
+      "key": "265649749:156224647",
+      "chapters_total": 50,
+      "chapters_done": 8,
+      "video_done": 8,
+      "doc_done": 0,
+      "audio_done": 0,
+      "quiz_done": 0,
+      "quiz_submitted": 0,
+      "homework_submitted": 0,
+      "failed": [
+        "时间上限中断于《6.2 编制综合指数》"
+      ],
+      "elapsed": 6081.8
+    }
+  ]
+}

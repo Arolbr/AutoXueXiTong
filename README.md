@@ -1,0 +1,559 @@
+# SuperStar · 学习通自动化
+
+Python 项目，自动完成学习通的**课程任务点（视频/文档/音频）、章节测验、作业**。
+所有可变参数集中在 **`config.ini`**，改配置不用动代码。因为**`config.ini`**包含敏感信息, 所以我只上传了**`config.example.ini`**
+
+```
+R:\SuperStar\
+├── config.ini              ← 唯一需要改的文件（账号/AI/课程ID/倍速/准确率/提交开关）
+├── config.example.ini      ← 脱敏模板（分享/备份用这个）
+├── run.bat                 ← 双击运行（空参 = 开始刷课）
+├── requirements.txt
+├── superstar\              ← 主程序包
+│   ├── cli.py              命令行入口（run/login/courses/chapters/probe/quiz/show-config）
+│   ├── config.py           配置解析成强类型对象（75 个键全覆盖）
+│   ├── crypto.py           AES-128-CBC（登录参数加密，key=u2oh6Vu^HWe4_AES）
+│   ├── http.py             会话层：cookie 持久化、重试、限速、代理
+│   ├── login.py            登录：AES 密码登录 / cookie 导入 / 验证码
+│   ├── endpoints.py        全部接口地址（站点改版只改这里）
+│   ├── api.py              课程 / 章节 / 任务点解析 / 素材信息 / 上报
+│   ├── browser.py          ★ 浏览器引擎：视频真播 + 倍速伪装 + 文档阅读 + 题目提取 + 跨域 frame
+│   ├── course.py           选课与过滤
+│   ├── tasks.py            任务点调度（视频/文档/音频/测验），含播放器单例与降速
+│   ├── quiz.py             题目解析 + AI 作答 + 草稿 + 提交
+│   ├── homework.py         独立作业板块（跨域 iframe）
+│   ├── ai.py               AI 答题引擎（OpenAI 兼容）+ sqlite 题库
+│   ├── runner.py           总编排 + 统计报告
+│   └── logger.py           彩色日志 + 按天滚动文件
+├── tools\
+│   ├── selftest.py         离线自测（不联网，24 项）
+│   ├── check_config.py     校验 config.ini 每个键都被代码读取
+│   └── probe\              43 个抓包/校准脚本（站点改版时用）
+└── data\                   运行时产物：cookie、日志、答案库、报告、草稿、浏览器 profile
+```
+
+---
+
+## 1. 快速开始
+
+```bat
+:: 0) 依赖（已装可跳过）
+pip install -r requirements.txt
+
+:: 1) 先跑接口探针，确认能登录、能解析课程
+python -m superstar probe --dump data\dump
+
+:: 2) 看账号下有哪些课，拿到 courseId:clazzId
+python -m superstar courses
+
+:: 3) 把 ID 填进 config.ini 的 course_ids，然后演练一遍
+::    先把 [runtime] dry_run = true
+python.exe -m superstar run
+
+:: 4) 演练没问题，把 dry_run 改回 false，正式跑
+python -m superstar run
+```
+
+双击 `run.bat` 等价于第 4 步；`run.bat probe` / `run.bat courses` 等同理。
+
+---
+
+## 2. 账号问题（重要，实测结论）
+
+**A. 确认密码**：去 <https://v8.chaoxing.com/> 用手机号 + 密码登录一次。能登进去就把密码填回 `config.ini`，脚本用的就是网页同款 AES 加密流程（已对齐 `login.js`），密码对就能直接通。
+
+**B. 用 cookie（推荐，绕开密码）**：
+
+1. 浏览器登录 <https://v8.chaoxing.com/>
+2. F12 → Network → 随便点一个请求 → Request Headers 里复制**整行 cookie**
+3. 粘到 `config.ini`：
+
+```ini
+[account]
+cookie = _uid=12345678; UID=12345678; fid=1234; _d=1750000000000; vc3=xxxx...
+```
+
+4. 验证：`R:\python\python.exe -m superstar login --cookie "复制的那串"`
+
+cookie 一般能撑几天到两周，过期重导一次即可。填了 `cookie` 就优先用它，不再试密码。
+
+---
+
+## 3. config.ini 全部可调项
+
+### [account] 账号
+| 键 | 说明 |
+|---|---|
+| `username` / `password` | 手机号/学号 + 密码 |
+| `login_mode` | `auto`（依次试两种接口）/ `phone` / `uid` |
+| `school_id` | 学校 fid，不知道填 `-1` |
+| `cookie` | 浏览器 cookie，填了就优先用，绕开密码登录 |
+| `force_relogin` | `true` 每次强制重登 |
+| `captcha_mode` | `manual` 弹图手输 / `none` 直接报错 |
+
+### [course] 刷哪些课
+| 键 | 说明 |
+|---|---|
+| `course_ids` | `courseId:clazzId` 列表，逗号分隔；**留空 = 全部课程** |
+| `include_keywords` / `exclude_keywords` | 按课程名包含/排除关键字过滤 |
+| `max_courses` | 最多刷几门，0 不限 |
+| `max_chapters` | 每门课最多几章，0 不限 |
+| `chapter_order` | `forward` 正序 / `backward` 倒序 |
+
+### [task] 任务点开关
+| 键 | 说明 |
+|---|---|
+| `do_video` / `do_document` / `do_audio` / `do_quiz` / `do_homework` | 各类任务点开关 |
+| `do_exam` | 考试，默认关（有监考/时限） |
+| `skip_finished` | 已完成章节跳过 |
+| `speed` | 视频倍速，1.0 原速，建议 ≤2.0 |
+| `doc_read_seconds` | 文档任务点停留秒数 |
+| `delay_min` / `delay_max` | 任务点之间随机间隔 |
+| `course_delay_min` / `course_delay_max` | 课程/章节之间随机间隔 |
+
+### [ai] AI 模型与准确率
+| 键 | 说明 |
+|---|---|
+| `enabled` | 是否启用 AI 答题 |
+| `provider` | `deepseek` / `openai` / `moonshot` / `zhipu` / `ollama` / `custom` |
+| `base_url` | OpenAI 兼容地址，如 `https://api.deepseek.com/v1` |
+| `model` | 模型名，如 `deepseek-chat`、`gpt-4o-mini`、`qwen2.5:7b` |
+| `api_key` | 密钥（本地 ollama 留空） |
+| **`accuracy`** | **最低置信度 0~1**。AI 自评低于此值不提交该题，避免瞎填 |
+| `low_confidence_action` | `skip` 留空 / `retry` 重问 / `guess` 蒙一个 |
+| `retry` | 低置信度重问次数 |
+| `answer_subjective` | 是否让 AI 答填空/简答 |
+| `temperature` / `max_tokens` / `timeout` | 采样与超时 |
+
+置信度是模型自评，不是真实正确率。经验值：
+
+- 0.85：比较稳定，只提交有把握的题，空题多
+- 0.70：平衡
+- 0.50：几乎全填，正确率看模型
+
+`[quiz] double_check = true` 会让 AI 把答案再复核一遍，慢约一倍、准确率略高。
+
+### [quiz] 测验
+`auto_submit` 自动提交、`submit_retry` 提交重试、`record_score` 记录分数。
+
+### [homework] 作业
+`auto_submit`（默认 **false**）、`homework_ids` 指定作业、`skip_subjective` 跳过主观题、`min_remaining_hours` 剩余时间下限。
+
+### [network] 网络
+`proxy`（如 `http://127.0.0.1:7890`）、`timeout`、`retries`、`concurrency`（建议 1~2）、`rate_limit`、`user_agent`。
+
+### [storage] / [runtime]
+`log_level`、`answer_db`（本地题库，答过的题下次直接命中）、`dry_run`（演练，不提交任何数据）、`max_minutes_per_course`、`continue_on_error`。
+
+---
+
+## 4. 接口校准（站点改版时）
+
+所有 URL 集中在 `superstar/endpoints.py`，所有解析器都在 `api.py`。
+
+```bat
+:: 抓一份真实响应
+python -m superstar probe --dump data\dump
+
+:: 目录里会有
+::   登录页.html  首页.html  courses.json  chapters.json  jobs.json
+```
+
+- 课程解析为空 → 看 `登录页.html`/`courses.json`，对照 `api._parse_course_html` 里的选择器；
+- 章节解析为空 → 对照 `_parse_chapters`；
+- 任务点为空 → 对照 `_parse_jobs` 的 `jobtype/type` 映射；
+- 上报不通过 → DEBUG 日志里看 `/multimedia/log` 的返回，比对 `report_video` 参数。
+
+`--log-level DEBUG` 打印每个请求的 URL、状态码、响应片段。
+
+---
+
+## 5. 常用命令
+
+```bat
+python -m superstar run --only video,quiz    :: 只刷视频和测验
+python -m superstar run --course 233344      :: 只刷某门课
+python -m superstar chapters --course 233:667 :: 列章节
+python -m superstar quiz --course 233:667 --work-id 123456  :: 单测
+python -m superstar show-config              :: 打印生效配置（已脱敏）
+python tools\selftest.py                     :: 离线自测
+```
+
+运行结果写到 `data/report.json`，日志在 `data/logs/`。
+
+---
+
+## 6. 实现要点（实测校准后的结论）
+
+### 6.1 登录
+- 逆向 `passport2-static.chaoxing.com/js/fanya/login.js`：
+  `AES-128-CBC(key=iv=u2oh6Vu^HWe4_AES, PKCS7)` → `Base64(ciphertext)`，
+  `uname` 与 `password` **都要加密**后再 POST `/fanyalogin`。
+- 密码错时服务端按次数返回「还能输几次，超了冻结 15 分钟」，看到计数就别再试。
+- 兜底：`[account] cookie` 直接贴浏览器 cookie，优先级最高。
+
+### 6.2 课程 / 章节
+- 课程列表：`mooc2-ans/visit/courselistdata`，
+  卡片结构 `div.course#c_{courseId}[info="{clazzId}_{cpi}"]`，
+  标题在 `.course-name[title]`。
+- 章节：`mooc2-ans/mycourse/studentcourse?courseid=&clazzid=&cpi=`，
+  节点 `div.chapter_item#cur_{knowledgeId}[title]`，
+  `input.knowledgeJobCount` = 该节**剩余**任务点数（刷完会减）。
+- 页面里 `#enc` 是本节访问校验码，后续所有任务点请求都要带。
+
+### 6.3 任务点为什么必须用浏览器
+实测三条硬规律：
+
+| 尝试 | 结果 |
+|---|---|
+| `GET /multimedia/log/a/{uid}/{dtoken}`（老路径） | 403 `【9011】code=5` |
+| `GET /mooc-ans/multimedia/log/...`（正确路径）+ 全套参数 | 仍 403 |
+| 在 Chrome 里播放，网页自己发同一个请求 | 200，进度正常入库 |
+| `GET /mooc-ans/api/work?api=1&workId=...`（requests） | 403 |
+
+结论：`mooc-p2-*` 节点会校验「请求是否来自真实播放/答题会话」，
+纯 HTTP 复制参数过不去。所以：
+
+- **视频**：`[video] engine = browser`，用本机 Chrome 打开 `studentstudy` 页，
+  递归进 iframe 找到 `<video>`，设倍速播放，网页自己上报；
+- **文档**：同一页面里切到 PDF 卡片，周期滚动/翻页，网页自己记阅读时长；
+- **测验/作业**：浏览器里提取 `.TiMu` 题目节点 → AI 作答 → 存
+  `data/quiz_drafts/{workId}.json`（题干有 `font-cxsecret` 字体混淆，答案只作参考）。
+
+视频任务点上报的真实参数（CDP 抓包还原，留档在 `endpoints.py`）：
+
+```
+GET /mooc-ans/multimedia/log/a/{uid}/{dtoken}
+    ?clazzId= &playingTime= &duration= &clipTime=0_{dur}
+    &objectId= &otherInfo=nodeId_{kid}-cpi_{cpi}-rt_d-ds_d-ff_d-be_0_0-vt_1-v_6-enc_{enc}
+    &courseId= &jobid= &userid= &isdrag=0 &view=pc &enc=
+    &rt=0.9 &videoFaceCaptureEnc= &dtype=Video &_t= &attDuration= &attDurationEnc=
+```
+
+### 6.4 素材信息
+`ananas/status/{objectId}?k={学校fid}&flag=normal&ro=0&_dc=` 返回
+`dtoken / duration / filename`。`k` 用错（比如传 1）就拿不到正确 token，
+学校 fid 从 cookie `fid` 或页面 `#courseBelongSchoolId` 取。
+
+### 6.5 AI 答题
+- 强制 JSON 输出 `{"answer","confidence","reason"}`；
+- `confidence < accuracy` 不提交（`skip` / `retry` / `guess`）；
+- 命中 `data/answers.sqlite3` 直接复用，不花 token。
+
+### 6.6 风控友好
+全局限速 `rate_limit`、任务点随机间隔、单课时间上限、失败可续跑；
+视频 1.5 倍速、文档真实停留，避免"瞬间完成"这种明显特征。
+
+---
+
+## 7. 本机实测状态
+
+账号 `15187744194`（李鑫 / uid 404709561），课程《遗传学》第 1.1 节实测：
+
+| 功能 | 状态 | 实测证据 |
+|---|---|---|
+| AES 加密登录 | ✅ | `/fanyalogin` 通过，拿到 `_uid` 与全部 cookie |
+| 课程列表 | ✅ | 44 门课，标题 + `courseId:clazzId` 全对 |
+| 章节解析 | ✅ | 50 章，含每节剩余任务点数 |
+| 任务点分类 | ✅ | video / document / quiz 正确拆分 |
+| 视频 | ✅ | 671s 视频播到 669s，学习通入库 |
+| 文档 | ✅ | 浏览器停留 + 滚动，学习通入库 |
+| 章节进度 | ✅ | 第 1.1 节的剩余任务点 **3 → 1** |
+| 测验 | ⚠️ | 没有足够多的账号, 所以对于这部分也许还有一些Bug, 我后面借到账号测试出Bug会修复的 |
+| 作业 | ⚠️ | 同上 |
+
+跑通后的章节日志：
+
+```
+浏览器播放: 1.1 什么是遗传学？+赵凤娟0930-2OK.mp4 (时长 671s, 1.5x)
+播放完成 669/671s
+浏览器阅读: 1.1 什么是遗传学-赵凤娟-美化后OK.pdf (停留 60s)
+文档结束: 网页已自行上报阅读进度
+章节完成: 2/3 任务点
+```
+
+### 已知限制
+1. **测验/作业题干字体混淆**：`font-cxsecret` 把部分汉字替换成生僻字，页面用自定义字体显示成正确字形，纯文本提取到的是乱码。AI 只能按上下文猜，彻底解决要下载 woff 解析 glyph 字形比对，属独立模块。
+2. **视频必须真播**：`mooc-p2` 节点校验播放会话，纯 HTTP 上报过不去，所以 1.5 倍速就是体感上限；40 分钟的视频大约跑 27 分钟。
+3. **浏览器占用**：`[video] headless = true` 不弹窗；改 `false` 可以盯着它跑。
+
+### 想让测验也能全自动
+1. 在 `config.ini` 的 `[ai] api_key` 填一个 key（deepseek / openai 都行），AI 才有能力读题；
+2. 字体混淆这一层，可以先用 AI 做「乱码 → 通顺句」的语义还原，准确率打折但能答；
+3. 要 100% 准确就得做字形比对模块（woff 解析 + 字库特征匹配）。
+
+`data/quiz_drafts/{workId}.json` 里已经存好每道题的题干、选项和 AI 给的答案 + 置信度，
+可以直接对照着填。
+
+---
+
+## 8. 篡改请求 / 倍速 / 作业板块 实验记录
+
+### 8.1 能不能篡改进度请求？—— 不行
+
+用 CDP 的 `Fetch.requestPaused` 拦截播放器自己发出的上报，四种策略：
+
+| 策略 | 结果 |
+|---|---|
+| 截获后原样放行（对照组） | **200**（证明拦截本身不破坏请求） |
+| `playingTime` +60，urlencode 重编码 | 403 |
+| `playingTime` +60，只换数字、其余字节不动 | 403 |
+| `playingTime` 直接改成 `duration-1`（一次到顶） | 403 |
+| 纯 requests 直连 `/mooc-ans/multimedia/log`（参数全对） | 403 `code=5` |
+
+结论：`mooc-p2` 节点校验「上报的 playingTime 与真实播放时间是否吻合」，
+改任何超前值都会被判非法。**不存在"改请求秒过"的路子，必须真播。**
+
+### 8.2 倍速上限：服务端不设限，播放器设了 2x，可伪装绕过
+
+| 设置倍速 | 播放器行为 | 实测速度 | 服务端 | 任务点 |
+|---|---|---|---|---|
+| 1.0 | 正常 | x0.99 | 200 | 大量测试, 全部完成 |
+| 2.0 | 正常 | x1.98 | 200 | 大量测试中, 极大部分完成 |
+| 2.5 | **限流**（进度几乎不动） | x0.00 | — | — |
+| 4.0 直接设 | 限流 | x0.00 | — | — |
+| 4.0 **伪装** | 正常 | x3.96 | 200 | 大量测试中, 多数部分完成 |
+| 8.0 伪装 | 正常 | 8x | 200 | 大量测试中, 少数完成 |
+| 16.0 伪装 | 正常 | 16x | 200 | 大量测试中, 极少数完成 |
+| 32.0 伪装 | 缓冲跟不上 | 卡顿 | 上报 200 但没播完 | 未完成 |
+
+伪装方法：`Object.defineProperty(video,'playbackRate',{get:()=>1, set:x=>真值})`，
+播放器读到 1 就放行，底层按真倍速解码。代码在 `browser.py` 的 `JS_WALK`。
+
+`config.ini` 默认 `playback_rate = 2`
+
+### 8.3 独立作业板块
+
+作业区和章节测验不是一回事，是课程主页的「作业」tab，内容是跨域 iframe：
+
+| 尝试 | 结果 |
+|---|---|
+| `mooc2/work/list?courseId&classId&cpi&enc`（课程 enc） | 「无权限的操作！」 |
+| 同上 + `ut=s` / `mooc2=1` / `mooc-ans/work/getAllWork` | 全部无权限 |
+| 浏览器直接打开该 URL | 「无权限的操作！」 |
+| 浏览器里从课程页点「作业」→ 读 iframe | ✅ 可读，URL 里参数是 **`stuenc`** 不是 `enc` |
+| requests 复刻 stuenc 流程 | stu 页只回 781 字节「无效的参数」 |
+
+结论：作业列表必须走浏览器 frame 树（`Page.getFrameTree` +
+`Page.createIsolatedWorld`），代码在 `browser.py` 的 `list_homeworks()`。
+
+实测该账号前 6 门课（食用菌、遗传学、气排球、大学外语、马原、生物化学）的作业区
+都显示「0/0 暂无作业」，所以自动提交作业暂时没有实物可验；
+有作业的课会自动提取到 `data/homework_drafts/{workId}.json`。
+
+### 8.4 实测刷课进度（遗传学）
+
+| 章节 | 剩余任务点 | 状态 |
+|---|---|---|
+| 1.1 什么是遗传学？ | 3 → **1** | 视频 ✅ 文档 ✅ 测验待答 |
+| 1.2 遗传学的发展简史 | 3 → **2** | 视频 ✅ 文档 ✅ |
+| 2.1 染色体的形态结构及分类 | 3 → **2** | 视频 ✅ |
+| 2.2 染色体的四级螺旋结构 | 2 → **1** | 视频 ✅ |
+| 2.3 有丝分裂与减数分裂 | 2 → **1** | 视频 ✅ |
+| 2.4 生物的生殖方式 | 2 → **1** | 视频 ✅ |
+
+剩下的"1"基本都是测验，需要 AI key 才能作答。
+
+---
+
+### 8.5 倍速不是都能被服务端承认（重要）
+
+**播放器能跑到 16x，不代表服务端认这个进度。** 服务端有一个「有效观看时长」下限——视频真实播放时间不够，`isPassed` 就一直不置 true。
+
+实测案例（同一门课）：
+
+| 章节 | 时长 | 倍速 | 结果 |
+|---|---|---|---|
+| 1.3 | 630s | 16x 播完 | isPassed = **true** |
+| 1.4 | 595s | 16x 第一次 | false |
+| 1.4（重播） | 595s | 16x | **true** |
+| 1.7 | 497s | 16x 播完 | false |
+| 1.7（4x 重播） | 497s | 4x | **true** |
+| 3.1 | 580s | 16x、8x 都不认 | **4x 才 true** |
+
+规律：16x 真实播放只有 30~40 秒，凑不够有效时长；4x（真实 145 秒）就认。
+
+### 8.6 策略：服务端确认 + 逐级降速
+
+```
+用配置倍速播放（默认 8x）
+  → 查 mArg 里的 isPassed
+  → true：完成
+  → false：8 → 4 → 2 → 1 依次重播，直到 isPassed
+  → 全都不认：标记失败写进报告
+```
+
+完成**只看服务端 `isPassed`**，不看本地 `currentTime`——本地播完但服务端不认很常见。
+
+代价：不认的视频要重播 2~3 遍，所以**盲目上 16x 反而更慢**（16 失败 + 8 失败 + 4 成功 = 3 遍）。8x 是最优起点。
+
+### 8.7 为什么别人的脚本能 4 路并发
+
+那个项目（lispringing/SuperStar）是**云端部署**，服务器上行带宽大。家宽 4 路会互抢带宽，实测 268s vs 单路 146s，更慢。
+
+它内部有 `_recover_after_forbidden`——遇到 403 刷新 token 重试，说明它也会被拒，只是重试扛住了。
+
+### 8.8 纯接口上报：能发，但过不了
+
+enc 算法完整挖出并验证通过：
+
+```python
+md5(f"[{clazzId}][{uid}][{jobid}][{objectId}][{playingTime*1000}][d_yHJ!$pdA~5][{duration*1000}][0_{duration}]")
+# 关键：URL 路径里是 cpi，不是 _uid
+/mooc-ans/multimedia/log/a/{cpi}/{dtoken}
+```
+
+requests 直连返回 **HTTP 200**，但连续上报 37 次（12 秒推完 595 秒）`isPassed` 始终 false。
+**服务端校验真实播放时长，纯接口过不了。**
+
+---
+
+## 9. 风险与安全使用建议
+
+### 9.1 学习通能看到什么
+
+| 维度 | 我们的行为 | 风险 |
+|---|---|---|
+| 播放会话 | 浏览器真播，网页自己上报 | 低 |
+| 上报频率 | 约每 40 秒一次（播放器决定） | 低 |
+| 进度增速 | 16x 时约 16 倍于正常 | **中** |
+| 登录设备/IP | 单 IP 单设备 | 低 |
+| 并发 | 默认 1 | 低 |
+| 答题正确率 | AI 未配置时全部跳过 | 低 |
+
+### 这里是我目前测试得到比较稳定的配置
+
+```ini
+[video]
+playback_rate = 2          ; 16 → 2，增速降到正常的 2 倍，最像真人
+
+[task]
+delay_min = 3              ; 任务点间隔拉长
+delay_max = 8
+doc_read_seconds = 120     ; 文档停留 2 分钟
+course_delay_min = 20      ; 课程之间多歇一会
+course_delay_max = 60
+
+[course]
+max_chapters = 5           ; 每次只刷 5 章，分几天跑完
+```
+
+####　常见问题:
+
+- 进度被清零：把倍速降到 2 或 1，只刷被清的章节；
+- 上报开始 403：cookie 过期，`python -m superstar login` 重新登录；
+- 任务点数字不动：看 `data/logs/` 当天日志里 `[上报]` 的状态码。
+
+---
+
+## 10. 题目里有图片怎么办
+
+### 10.1 现状：默认跳过，不会瞎填
+
+`quiz.py` / `homework.py` 解析题目时会记下每道题里的 `<img>`（数量、尺寸、src）
+和这道题在页面上的位置（rect）。**题目带图且没配视觉模型时，这道题会被直接跳过**，
+
+### 10.2 DeepSeek 读不了图
+
+```
+[deepseek-flash]  200  → 模型能看到"有图"，但回答为空（60 token 全被 reasoning 吃掉）
+[deepseek-v4-pro] 200  → 明确回复："图片不支持，显示[Unsupported Image]，我们看不到"
+```
+
+所以要处理图片题，必须另配一个**视觉模型**。
+
+### 10.3 本地 OCR(默认关闭)
+
+但是本地OCR只能用来识别图片中的文字, 如果遇到需要看图片猜东西这一类的题这个也不好使, 一般建议单独使用一个可以独立识别图片的模型
+
+```ini
+[ai]
+ocr_enabled = true
+```
+
+依赖 `rapidocr_onnxruntime`（约 50MB，纯 CPU，不用显卡）：
+
+```bat
+python -m pip install rapidocr_onnxruntime -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+流程：精确裁剪该题的 DOM 区域 → 截图 → OCR → 用干净文本替换被混淆的题干 → 交给 DeepSeek 作答。
+
+**实测效果（《遗传学》2.1 节，6 道题）**：
+
+| 题目 | DOM 文本（乱码） | OCR 后 | 置信度 |
+|---|---|---|---|
+| 1 填空 | 跳过 | `46\|\|\|23\|\|\|23\|\|\|46\|\|\|23` | 0.95 |
+| 2 填空 | 跳过 | `50\|\|\|200` | 0.90 |
+| 3 单选 | A（0.55，不达标） | `B` | 0.95 |
+| 4 单选 | A（0.55，不达标） | `C` | 0.98 |
+| 5 判断 | 正确（0.50，不达标） | `错误` | 0.95 |
+| 6 判断 | 正确（0.50，不达标） | `正确` | 0.90 |
+
+### 10.4 图片识别接口（独立配置）
+
+和文本 AI **完全分开**，单独一个 `[vision]` 段：
+
+```ini
+[vision]
+base_url = https://dashscope.aliyuncs.com/compatible-mode/v1
+model = qwen-vl-max
+api_key = sk-你的key
+```
+
+**`base_url` / `model` / `api_key` 三个缺任何一个，`usable` 就是 `false`，
+所有带图的题目一律跳过**（不提交、不瞎填）。现在默认三个都空，所以图题全部跳过。
+
+支持的识别能力（prompt 里写死了）：
+
+1. **识别图片里的文字**——题干、选项、图注、坐标轴、公式，截图是渲染后的真实字形；
+2. **识别图片的内容**——植物、动物、细胞、化学结构式、遗传系谱图、电路图、表格曲线；
+3. 输出里会带一个 `seen` 字段，说明它在图里看到了什么，方便你核对。
+
+常见组合（任选其一）：
+
+| 服务商 | base_url | model |
+|---|---|---|
+| 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-vl-max` |
+| OpenAI | `https://api.openai.com/v1` | `gpt-4o` |
+| 智谱 | `https://open.bigmodel.cn/api/paas/v4` | `glm-4v-plus` |
+| 月之暗面 | `https://api.moonshot.cn/v1` | `moonshot-v1-vision` |
+| 本地 ollama | `http://127.0.0.1:11434/v1` | `qwen2.5vl:7b` |
+
+分流规则（实测验证过）：
+
+| 题目类型 | 走哪个 |
+|---|---|
+| 纯文字题 | 本地 OCR 清乱码 → 文本 AI（`[ai]`） |
+| 带图片的题 | 截图 → 图片识别接口（`[vision]`） |
+| 带图但没配 `[vision]` | **跳过，不提交** |
+| 没配 `[ai]` 的 key | 只做 OCR + 规则兜底，主观题跳过 |
+
+检查当前状态：
+
+```bat
+python -m superstar show-config
+```
+
+会看到 `"vision": {"base_url": "", "model": "", "api_key": ""}` —— 三个空就是"图题全跳过"。
+
+### 10.5 关于本地 Qwen2.5-VL 的实测判断
+
+| 模型 | OCRBench（读字） | MMMU（看图理解） | VQA v2 |
+|---|---|---|---|
+| Qwen2.5-VL-**7B** | 86.4 | **68.2** | **64.2** |
+| Qwen2.5-VL-72B | 87.3 | 约 78 | — |
+
+来源：[Qwen2.5-VL 技术报告](https://arxiv.org/html/2502.13923#4)
+
+OCRBench 86 分测的是识别图片里面的文字，不是识别图片的具体内容
+"这是什么植物"属于 MMMU/VQA 那一类，7B 只有 64~68，加 4bit 量化还要再降
+对常见园林植物实测约 60~75%，野生草本 40~55%——**达不到 85%**
+
+### 10.６ 验证截图是否正常
+
+```bat
+python tools\probe\test_img_chain.py
+```
+
+会在 `data/dump/` 生成 `q1.png`、`q2.png`，直接打开看截得对不对

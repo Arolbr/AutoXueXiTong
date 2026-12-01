@@ -1,0 +1,529 @@
+"""测验解析与作答。
+
+流程：拉取测验页 -> 解析题目（HTML 或 JSON 两种来源）-> AI 逐题作答
+-> 按 accuracy 阈值过滤 -> 组提交报文 -> 提交 -> 记录分数。
+
+题目结构在不同页面版本里差异很大，所以解析器是多套选择器 + 正则兜底。
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from lxml import html as lxml_html
+
+from .ai import AIAnswerer, Answer, Question
+from .api import ChaoxingAPI, Chapter, Course
+from .config import Config
+from .logger import get
+
+log = get("quiz")
+
+_OPT_SPLIT = re.compile(r"^([A-Za-z])[\s、.．:：)）]\s*(.*)$", re.S)
+
+_TYPE_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"多选|多项选择|不定项"), "multiple"),
+    (re.compile(r"单选|单项选择"), "single"),
+    (re.compile(r"判断"), "judge"),
+    (re.compile(r"填空"), "fill"),
+    (re.compile(r"简答|问答|论述|名词解释|计算|分析|案例"), "short"),
+]
+
+
+def detect_type(text: str, option_count: int = 0) -> str:
+    for pat, t in _TYPE_RULES:
+        if pat.search(text or ""):
+            return t
+    if option_count == 2:
+        return "judge"
+    if option_count >= 2:
+        return "single"
+    if option_count == 0:
+        return "fill"
+    return "unknown"
+
+
+@dataclass
+class QuizResult:
+    total: int = 0
+    answered: int = 0
+    accepted: int = 0
+    skipped: int = 0
+    submitted: bool = False
+    score: str = ""
+    answers: list[Answer] = field(default_factory=list)
+    message: str = ""
+
+
+# ====================================================================== 解析 ====
+def _clean(text: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    text = text.replace("\xa0", " ").replace("&nbsp;", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _parse_options(node: Any) -> list[tuple[str, str]]:
+    """从题目节点里抽选项。兼容 ul/li、div.option、label 多种结构。"""
+    texts: list[str] = []
+
+    # 结构化
+    for xp in (
+        './/*[contains(@class,"mark_letter")]//li//text()',
+        './/*[contains(@class,"option")]//text()',
+        './/label[contains(@class,"option")]//text()',
+        './/div[contains(@class,"answerList")]//text()',
+    ):
+        found = [t for t in node.xpath(xp) if _clean(t)]
+        if len(found) >= 2 and len(found) > len(texts):
+            texts = found
+
+    if not texts:
+        # 兜底：A、xxx 形式的行
+        raw = _clean(node.xpath("string(.)"))
+        chunks = re.split(r"(?=[A-Za-z][、.．:：)）])", raw)
+        texts = [c.strip() for c in chunks[1:] if c.strip()]
+
+    options: list[tuple[str, str]] = []
+    for t in texts:
+        t = _clean(t)
+        if not t:
+            continue
+        m = _OPT_SPLIT.match(t)
+        if m:
+            key, val = m.group(1).upper(), m.group(2).strip()
+        else:
+            key, val = chr(ord("A") + len(options)), t
+        if len(key) == 1 and key not in [k for k, _ in options]:
+            options.append((key, val[:200]))
+    return options
+
+
+def parse_questions_html(page: str) -> list[Question]:
+    out: list[Question] = []
+    if not page:
+        return out
+    try:
+        doc = lxml_html.fromstring(page)
+    except Exception:  # noqa: BLE001
+        doc = None
+
+    nodes: list[Any] = []
+    if doc is not None:
+        for xp in (
+            '//div[contains(@class,"questionLi")]',
+            '//div[contains(@class,"TiMu")]',
+            '//div[contains(@class,"question-item")]',
+            '//li[contains(@class,"question")]',
+            '//div[@data-questionid]',
+        ):
+            nodes = doc.xpath(xp)
+            if nodes:
+                break
+
+    if not nodes:
+        # 纯正则兜底：按「数字.」切题
+        blocks = re.split(r'(?=<(?:div|li|p)[^>]*>\s*(?:<[^>]+>\s*)*\d+[、.．])', page)
+        for i, b in enumerate(blocks[1:], 1):
+            q = _question_from_text(_clean(b), qid=str(i))
+            if q and q.stem:
+                out.append(q)
+        return out
+
+    for i, node in enumerate(nodes):
+        qid = (
+            node.get("data-questionid")
+            or node.get("data")
+            or node.get("questionid")
+            or node.get("id")
+            or str(i + 1)
+        )
+        qid = re.sub(r"\D", "", str(qid)) or str(i + 1)
+
+        head = " ".join(
+            _clean(t)
+            for t in node.xpath(
+                './/*[contains(@class,"mark_name") or contains(@class,"question-title")'
+                ' or contains(@class,"stem") or contains(@class,"title")]//text()'
+            )
+        )
+        whole = _clean(node.xpath("string(.)"))
+        stem_src = head or whole
+        if not stem_src:
+            continue
+        options = _parse_options(node)
+        qtype = detect_type(whole[:60] + " " + head[:60], len(options))
+        stem = re.sub(r"^\s*\d+[、.．]\s*", "", stem_src)
+        stem = re.sub(r"^[（(【\[](?:单选题|多选题|判断题|填空题|简答题|论述题)[）)】\]]\s*", "", stem)
+        out.append(
+            Question(
+                qid=qid,
+                qtype=qtype,
+                stem=stem[:600],
+                options=options,
+                raw={"html": node.text_content()[:1200] if hasattr(node, "text_content") else ""},
+            )
+        )
+    log.debug("HTML 解析到 %d 题", len(out))
+    return out
+
+
+def _question_from_text(text: str, qid: str) -> Question | None:
+    options = _parse_options_from_text(text)
+    stem = re.split(r"(?=[A-Za-z][、.．:：)）])", text)[0]
+    stem = re.sub(r"^\s*\d+[、.．]\s*", "", stem).strip()
+    if not stem:
+        return None
+    return Question(qid=qid, qtype=detect_type(text[:80], len(options)), stem=stem[:600], options=options)
+
+
+def _parse_options_from_text(text: str) -> list[tuple[str, str]]:
+    chunks = re.split(r"(?=[A-Za-z][、.．:：)）])", text)
+    out: list[tuple[str, str]] = []
+    for c in chunks[1:]:
+        m = _OPT_SPLIT.match(c.strip())
+        if m:
+            out.append((m.group(1).upper(), _clean(m.group(2))[:200]))
+    return out
+
+
+def parse_questions_json(data: dict[str, Any]) -> list[Question]:
+    """兼容 getWork / getQuestion JSON：questionList[].{id, name, type, options}"""
+    out: list[Question] = []
+    items: list[Any] = []
+    for key in ("questionList", "questions", "data", "list", "questionArray"):
+        v = data.get(key)
+        if isinstance(v, list) and v:
+            items = v
+            break
+        if isinstance(v, dict):
+            for k2 in ("questionList", "questions", "list"):
+                if isinstance(v.get(k2), list):
+                    items = v[k2]
+                    break
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            continue
+        qid = str(it.get("id") or it.get("questionId") or it.get("qid") or i + 1)
+        stem = _clean(str(it.get("name") or it.get("title") or it.get("stem") or it.get("questionName") or ""))
+        tname = str(it.get("type") or it.get("questionType") or it.get("typeName") or "")
+        opts: list[tuple[str, str]] = []
+        raw_opts = it.get("options") or it.get("optionList") or it.get("answers") or []
+        if isinstance(raw_opts, str):
+            raw_opts = _parse_options_from_text(raw_opts)
+        for j, o in enumerate(raw_opts):
+            if isinstance(o, dict):
+                k = str(o.get("key") or o.get("name") or o.get("option") or chr(65 + j)).strip().upper()[:1]
+                v = _clean(str(o.get("value") or o.get("content") or o.get("text") or ""))
+            else:
+                k, v = chr(65 + j), _clean(str(o))
+            if k:
+                opts.append((k, v[:200]))
+        if not stem:
+            continue
+        out.append(Question(qid=qid, qtype=detect_type(tname, len(opts)), stem=stem[:600], options=opts, raw=it))
+    log.debug("JSON 解析到 %d 题", len(out))
+    return out
+
+
+def parse_any(payload: dict[str, Any]) -> list[Question]:
+    page = payload.get("html") or ""
+    qs = parse_questions_html(page)
+    if qs:
+        return qs
+    js = payload.get("json")
+    if isinstance(js, dict):
+        return parse_questions_json(js)
+    return []
+
+
+# ====================================================================== 作答 ====
+def answer_questions(
+    questions: list[Question],
+    answerer: AIAnswerer,
+    cfg: Config,
+    player: Any = None,
+    shots: dict[int, str] | None = None,
+    vision: Any = None,
+) -> list[Answer]:
+    """逐题作答。
+
+    分流规则：
+      - 带图的题 -> 独立的图片识别接口（vision.py）；没配置就跳过
+      - 纯文字题 -> 文本 AI（ai.py）
+    """
+    shots = shots or {}
+    results: list[Answer] = []
+    for idx, q in enumerate(questions, 1):
+        if q.has_image:
+            shot = shots.get(idx - 1, "")
+            if vision is not None and getattr(vision, "usable", False):
+                ans = vision.answer(q, shot)
+                if ans.value and ans.confidence >= cfg.ai.accuracy:
+                    ans.accepted = True
+            else:
+                miss = getattr(getattr(cfg, "vision", None), "missing", [])
+                ans = Answer(
+                    question=q,
+                    value="",
+                    confidence=0.0,
+                    source="none",
+                    reason="未配置图片识别接口（缺 " + "/".join(miss) + "），跳过" if miss else "未配置图片识别接口，跳过",
+                )
+        else:
+            ans = answerer.answer(q)
+        results.append(ans)
+        flag = "✔" if ans.accepted else "✖"
+        tag = " [图]" if q.has_image else ""
+        log.info(
+            "[%d/%d] %s%s %s -> %s  %.2f (%s)",
+            idx, len(questions), flag, tag, q.stem[:40], ans.value or "跳过", ans.confidence, ans.source,
+        )
+    return results
+
+
+def ocr_questions(questions: list[Question], player: Any, cfg: Config) -> dict[int, str]:
+    """给每道题截图并 OCR，用干净文本替换被字体混淆的题干。返回 {题序: 截图base64}。"""
+    shots: dict[int, str] = {}
+    if player is None or not cfg.ai.ocr_enabled:
+        return shots
+    from .ocr import get_ocr
+
+    engine = get_ocr(cfg.ai.ocr_enabled)
+    if not engine.enabled:
+        return shots
+
+    for i, q in enumerate(questions):
+        try:
+            b64 = player.screenshot_question(i)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("第 %d 题截图失败: %s", i + 1, exc)
+            continue
+        if not b64:
+            continue
+        shots[i] = b64
+        text = engine.recognize(b64)
+        if not text:
+            continue
+        cleaned = _clean_ocr(text)
+        if len(cleaned) >= max(8, int(len(q.stem) * 0.5)):
+            log.debug("第 %d 题 OCR: %s", i + 1, cleaned[:60])
+            q.stem = cleaned[:1500]
+            q.raw["ocr"] = True
+    return shots
+
+
+def _clean_ocr(text: str) -> str:
+    """去掉答题框工具栏带来的噪声（"第一空：国可上传附件" 这类）。"""
+    for junk in ("上传附件", "[填空题]", "(填空题)", "【填空题】"):
+        text = text.replace(junk, "")
+    # 答题框区域从「第一空：」「第二空：」开始，后面都是编辑器的图标噪声
+    text = re.split(r"第[一二三四五六七八九十]空\s*[：:]", text)[0]
+    # 去掉残留的单字碎片（OCR 把图标识别成「国」「回」「力」这类）
+    text = re.sub(r"(?<=[\u4e00-\u9fa5])(国可|国回|力回鸟|回白|国)(?=[\u4e00-\u9fa5])", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def build_submit_payload(answers: list[Answer]) -> dict[str, Any]:
+    """学习通两套提交格式都生成，提交层依次尝试。"""
+    pairs = [
+        {"question_id": a.question.qid, "answer": a.value, "type": a.question.qtype}
+        for a in answers
+        if a.accepted and a.value
+    ]
+    flat: dict[str, str] = {}
+    for i, p in enumerate(pairs):
+        flat[f"answer[{i}]"] = p["answer"]
+        flat[f"answerwqbid[{i}]"] = p["question_id"]
+    return {
+        "pairs": pairs,
+        "json": json.dumps({p["question_id"]: p["answer"] for p in pairs}, ensure_ascii=False),
+        "flat": flat,
+    }
+
+
+def run_quiz(
+    api: ChaoxingAPI,
+    answerer: AIAnswerer,
+    cfg: Config,
+    course: Course,
+    chapter: Chapter,
+    work_id: str,
+    title: str = "",
+) -> QuizResult:
+    res = QuizResult()
+    log.info("开始测验《%s》 id=%s", title or (chapter.title if chapter else "未命名"), work_id)
+
+    payload: dict[str, Any] = {}
+    try:
+        payload = api.fetch_work(course, work_id)
+    except Exception as exc:  # noqa: BLE001
+        res.message = f"拉取测验失败: {exc}"
+        log.warning(res.message)
+        return res
+
+    questions = parse_any(payload)
+    res.total = len(questions)
+    if not questions:
+        res.message = "未解析到题目（页面结构可能变化，用 --dump-quiz 保存页面排查）"
+        log.warning(res.message)
+        return res
+
+    answers = answer_questions(questions, answerer, cfg)
+    res.answers = answers
+    res.answered = sum(1 for a in answers if a.value)
+    res.accepted = sum(1 for a in answers if a.accepted and a.value)
+    res.skipped = res.total - res.accepted
+
+    if not res.accepted:
+        res.message = "没有达到准确率阈值的题目，未提交"
+        log.warning(res.message)
+        return res
+
+    if cfg.runtime.dry_run:
+        res.message = f"[演练] 应提交 {res.accepted}/{res.total} 题: {build_submit_payload(answers)['pairs']}"
+        log.info(res.message)
+        return res
+
+    if not cfg.quiz.auto_submit:
+        res.message = "auto_submit=false，只作答不提交"
+        log.info(res.message)
+        return res
+
+    body = build_submit_payload(answers)
+    attempts = 1 + max(0, cfg.quiz.submit_retry)
+    for i in range(attempts):
+        try:
+            js = api.submit_work(course, work_id, body["pairs"])
+            log.debug("提交返回: %s", js)
+            ok = _submit_ok(js)
+            if ok:
+                res.submitted = True
+                res.score = _extract_score(js)
+                res.message = f"提交成功 {res.accepted}/{res.total} 题" + (f" 得分 {res.score}" if res.score else "")
+                log.info(res.message)
+                return res
+            res.message = f"提交失败: {js}"
+        except Exception as exc:  # noqa: BLE001
+            res.message = f"提交异常: {exc}"
+        log.warning("第 %d 次提交未成功: %s", i + 1, res.message)
+    return res
+
+
+def run_quiz_browser(
+    player: Any,
+    api: ChaoxingAPI,
+    answerer: AIAnswerer,
+    cfg: Config,
+    course: Course,
+    chapter: Chapter,
+    work_id: str,
+    title: str = "",
+) -> QuizResult:
+    """浏览器内提取题目 -> AI 作答 -> 存草稿。
+
+    学习通新版题目对 mooc-ans 接口有会话级校验（requests 直连 403），
+    且题干带 font-cxsecret 字体混淆，所以这里只负责「拿题 + 给答案」，
+    是否落笔提交由 [quiz] 配置与人工确认决定。
+    """
+    res = QuizResult()
+    log.info("浏览器提取测验《%s》 workid=%s", title or chapter.title, work_id)
+    try:
+        data = player.extract_work(api.study_url(course, chapter))
+    except Exception as exc:  # noqa: BLE001
+        res.message = f"浏览器提取失败: {exc}"
+        log.warning(res.message)
+        return res
+
+    items = data.get("items") or []
+    res.total = len(items)
+    if not items:
+        res.message = "页面上没有找到 .TiMu 题目节点"
+        log.warning(res.message)
+        return res
+
+    questions: list[Question] = []
+    for i, it in enumerate(items, 1):
+        stem = str(it.get("stem") or "").strip()
+        type_hint = str(it.get("type") or "")
+        opts: list[tuple[str, str]] = []
+        for j, o in enumerate(it.get("opts") or []):
+            m = _OPT_SPLIT.match(str(o).strip())
+            if m:
+                opts.append((m.group(1).upper(), m.group(2).strip()[:200]))
+            else:
+                opts.append((chr(ord("A") + j), str(o).strip()[:200]))
+        questions.append(
+            Question(
+                qid=str(it.get("id") or i),
+                qtype=detect_type(type_hint + " " + stem, len(opts)),
+                stem=stem[:600],
+                options=opts,
+                images=list(it.get("imgs") or []),
+                rect=it.get("rect"),
+            )
+        )
+
+    shots = ocr_questions(questions, player, cfg)
+    from .vision import VisionAnswerer
+
+    answers = answer_questions(questions, answerer, cfg, player=player, shots=shots,
+                               vision=VisionAnswerer(cfg))
+    res.answers = answers
+    res.answered = sum(1 for a in answers if a.value)
+    res.accepted = sum(1 for a in answers if a.accepted and a.value)
+    res.skipped = res.total - res.accepted
+
+    draft = cfg.storage.data_dir / "quiz_drafts"
+    draft.mkdir(parents=True, exist_ok=True)
+    (draft / f"{work_id}.json").write_text(
+        json.dumps(
+            {
+                "work_id": work_id,
+                "course": course.key,
+                "chapter": chapter.title,
+                "questions": [
+                    {"qid": q.qid, "type": q.qtype, "stem": q.stem, "options": q.options}
+                    for q in questions
+                ],
+                "answers": [
+                    {"qid": a.question.qid, "answer": a.value, "confidence": a.confidence, "source": a.source}
+                    for a in answers
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    res.message = (
+        f"已提取 {res.total} 题，AI 作答 {res.answered} 题（达标 {res.accepted}），"
+        f"草稿见 data/quiz_drafts/{work_id}.json"
+    )
+    if "font-cxsecret" in json.dumps(items, ensure_ascii=False):
+        res.message += "；题干含字体混淆，答案仅供参考"
+    log.info(res.message)
+    return res
+
+
+def _submit_ok(js: Any) -> bool:
+    if not isinstance(js, dict):
+        return False
+    if js.get("error"):
+        return False
+    for k in ("status", "success", "result", "isSuccess"):
+        v = js.get(k)
+        if v in (True, 1, "true", "True", "success", "1"):
+            return True
+    msg = str(js.get("msg") or js.get("message") or js.get("raw") or "")
+    return any(x in msg for x in ("成功", "提交完成", "已提交"))
+
+
+def _extract_score(js: dict[str, Any]) -> str:
+    for k in ("score", "totalScore", "grade", "getScore"):
+        if k in js and js[k] not in (None, ""):
+            return str(js[k])
+    m = re.search(r"(\d+(?:\.\d+)?)\s*分", json.dumps(js, ensure_ascii=False))
+    return m.group(1) if m else ""

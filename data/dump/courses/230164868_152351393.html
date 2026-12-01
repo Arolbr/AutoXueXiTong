@@ -1,0 +1,1614 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+	<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+	<title></title>
+	<link rel="stylesheet" type="text/css" href="/mooc2-ans/css/coursedata/common.css?v=2023-0908-1500"/>
+	<link rel="stylesheet" type="text/css" href="/mooc2-ans/css/coursedata/pop.css?v=2025-0527-1459"/>
+	<link rel="stylesheet" type="text/css" href="/mooc2-ans/css/courselist/q_chapter_icon.css"/>
+	<link rel="stylesheet" type="text/css" href="/mooc2-ans/css/courselist/q_chapter.css?v=2026-0828-1200"/>
+	<style>
+        .fanya4-embedded-chapter body { background: transparent; }
+        *{outline: none}
+	    .chapter_item{cursor: pointer}
+	    .dataSearch{ width:200px; height:36px; border-radius:40px;position:relative;}
+        .dataSearch_input{ width:122px; height:34px;font-size:14px; color:#131B26;  border:1px solid #D5D7D9;background:none;position:absolute;left:0;top:0;z-index:2;padding:0 62px 0 14px; border-radius:40px;font-family:microsoft Yahei;}
+        .dataSearch_input:hover,.dataSearch:hover .dataSearch_input{border:1px solid #3a8bff;}
+        .dataSearch_input:focus{outline:none;border:1px solid #3a8bff;}
+        .dataSearch_bnt{ width:16px; height:16px;background:url(/mooc2-ans/images/knowledgepoints/ico-search.png) no-repeat 0 0; background-size:16px auto; border:0 none; cursor:pointer;position:absolute;right:14px;top:50%;margin-top:-8px;z-index:3;outline:none; overflow:hidden;}
+        .dataSearch_input:hover+.dataSearch_bnt,.dataSearch_input:focus+.dataSearch_bnt,.dataSearch:hover .dataSearch_bnt{background-position:0 -20px; background-size:16px auto;}
+        .dataSearch_dele{ width:14px; height:14px; background:url(/mooc2-ans/images/search_dele.png) no-repeat center/14px; display:block; position:absolute; right:40px; top:50%; margin-top:-7px; display:none; z-index:3;}
+        @supports (caret-color:#3a8bff) {
+            .dataSearch_input{
+                color:#131B26;
+                caret-color:#3a8bff;
+            }
+        }
+        .breadcrumb_a {
+             color: #3A8BFF;
+             display: block;
+             max-width: 100px;
+             overflow: hidden;
+             white-space: nowrap;
+             text-overflow: ellipsis;
+         }
+         .NoResult{
+             padding: 325px 0;
+             line-height: 20px;
+             font-size: 14px;
+             color: #8A8B99;
+             text-align: center;
+          }
+        .nodata {
+            text-align: center;
+            min-height: calc(100vh - 220px);
+            line-height: calc(100vh - 220px);
+            font-size: 14px;
+            color: #A8A8B3;
+            user-select: none;
+        }
+        .dataSearch_chapter_searchName{color: #3A8BFF;}
+
+        .catalog_tishi240>.bntHoverTips{ margin-left:-30px;}
+        .catalog_tishi240>.bntHoverTips i{ left:30px;}
+        .catalog_tishi320>.bntHoverTips{ margin-left:-30px;}
+        .catalog_tishi320>.bntHoverTips i{ left:30px;}
+        /*无障碍元素隐藏*/
+        .element-invisible-hidden {
+            position: absolute !important;
+            clip: rect(1px 1px 1px 1px); /* IE6, IE7 */
+            clip: rect(1px, 1px, 1px, 1px);
+        }
+        .popDiv{top:50%;transform:translate(-50%,-50%)}
+        .catalog_tishi273>.bntHoverTips{width:241px;padding:0 16px;left:50%;margin-left:-120px;opacity:0;visibility:hidden;-webkit-transition:opacity .1s .1s,visibility .1s .1s;-moz-transition:opacity .1s .1s,visibility .1s .1s;-ms-transition:opacity .1s .1s,visibility .1s .1s;-o-transition:opacity .1s .1s,visibility .1s .1s;transition:opacity .1s .1s,visibility .1s .1s}
+        .catalog_tishi273:hover>.bntHoverTips{display:block;opacity:1;visibility:visible;-webkit-transition:opacity .3s 1s,visibility .3s .3s;-moz-transition:opacity .3s 1s,visibility .3s .3s;-ms-transition:opacity .3s 1s,visibility .3s .3s;-o-transition:opacity .3s 1s,visibility .3s .3s;transition:opacity .3s 1s,visibility .3s .3s}
+        .xs_table .catalog_task .icon-chuangguan.catalog_tishi273>.bntHoverTips,.xs_table .catalog_task .icon-dingshi>.bntHoverTips{height:54px;line-height:17px;top:-65px;text-align:left}
+        .xs_table .catalog_task .icon-chuangguan.catalog_tishi273 .bntHoverTips i,.xs_table .catalog_task .icon-dingshi .bntHoverTips i{top:54px;left:60px}
+        .xs_table .catalog_task .icon-chuangguan.catalog_tishi273 .bntHoverTips em,.xs_table .catalog_task .icon-dingshi .bntHoverTips em{display: inline-block;margin-top:10px;letter-spacing: 0.3px;}
+		.stuStudyProgress{margin-left:30px;}
+		.stuStudyProgress_btn{height:32px;padding:0 14px;border:0;border-radius:16px;background:#3A8BFF;color:#fff;font-size:14px;line-height:32px;cursor:pointer;}
+		.stuStudyProgress_btn img{width:16px;height:16px;margin-right:5px;vertical-align:-3px;}
+		.stuStudyProgress_btn_complete{background:#F0F1F2;color:#A8A8B3;cursor:default;}
+		.stuLastStudy{display:inline-flex;height:22px;margin-left:8px;padding:2px 8px;box-sizing:border-box;align-items:center;gap:3px;border-radius:4px;background:#E6F4FF;color:#3A8BFF;font-size:12px;line-height:18px;vertical-align:middle;}
+		.stuLastStudy img{width:12px;height:12px;}
+		.chapter_toggle_all{position:absolute;right:0;top:0;color:#7B9CC9;font-size:14px;cursor:pointer;}
+		.chapter_toggle_all img{width:11px;height:10px;margin-right:4px;vertical-align:0;transition:transform .2s;}
+		.chapter_toggle_all.is-collapsed img{transform:rotate(180deg);}
+	</style>
+    <script>
+        if (window.self !== window.top && new URLSearchParams(window.location.search).get('fanya4Chapter') === '1') {
+            document.documentElement.classList.add('fanya4-embedded-chapter');
+        }
+    </script>
+</head>
+<body >
+    <div class="fanyaChapter" id="fanyaChapter">
+<input type="hidden" value="485338477" class="cpi" id="cpi"/>
+<input type="hidden" id="bulletFormat" value=""/>
+<input type="hidden" id="courseId" value="230164868"/>
+<input type="hidden" id="clazzId" value="152351393"/>
+<input type="hidden" id="enc" value="2fabf8886a7551cd439c0dcdb3e77f9f"/>
+<input type="hidden" id="catalog" value="目录"/>
+<div class="fanyaChapterWhite">
+    <div class="chapter_head clearfix">
+
+            <h2 class="xs_head_name fl" tabindex="0"><i class="catalog_points_yi fl"></i>
+
+已完成任务点: <span style="color:#00B368">0</span>/46
+                <div class="catalog_jindu">
+                    <div class="catalog_ressbar"><div class="catalog_ressbar_width" style="width:0%"></div></div>
+                </div>
+            </h2>
+        <div class="dataSearch fr" style="margin-left: 30px;">
+            <div class="fl DySeleft">
+                    <a class="dataSearch_dele" href="javascript:" style="display: none;"></a>
+                                <input type="text" id="searchChapterListByName" name="searchChapterListByName" value="" class="dataSearch_input fl" placeholder="搜索" style="width:122px;padding:0 62px 0 14px;"/>
+                <input type="button" onclick="searchChapterListByName()" value="" class="dataSearch_bnt fl" style="top:18px" aria-label="搜索"/>
+            </div>
+        </div>
+
+    </div>
+    <div class="chapter_body xs_table">
+        <div class="chapter_th">
+            <span class="chapter_th_mulu"><div class="inputCheck fl"><input type="checkbox" name="checkbox" value="" /></div><div id="chapterMsg" style="display: inline;">目录</div></span>
+            <span class="chapter_th_renwu">状态</span>
+                <a class="chapter_toggle_all" href="javascript:void(0);" data-collapse-text="收起全部章节" data-expand-text="展开全部章节"><img src="/mooc2-ans/images/courselist/Union.png" alt=""/><span>收起全部章节</span></a>
+        </div>
+        <input type="hidden" value="-1" id="countListSearchChapter"/>
+        <div class="chapter_td">
+            <div class="chapter_verticalLine"></div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">1</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="一 导论">
+                                                                                        一 导论 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854271"
+                                                         onclick="toOld('230164868', '685854271', '152351393',0)"
+                                                         href="javascript:;" title="气排球起源与历史"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854271"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854271"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">1.1</span> 气排球起源与历史 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854272"
+                                                         onclick="toOld('230164868', '685854272', '152351393',0)"
+                                                         href="javascript:;" title="气排球特点、功能及发展"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854272"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854272"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">1.2</span> 气排球特点、功能及发展 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854273"
+                                                         onclick="toOld('230164868', '685854273', '152351393',0)"
+                                                         href="javascript:;" title="气排球比赛方法与主要赛事"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854273"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854273"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">1.3</span> 气排球比赛方法与主要赛事 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854274"
+                                                         onclick="toOld('230164868', '685854274', '152351393',0)"
+                                                         href="javascript:;" title="气排球场地与器材"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854274"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854274"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">1.4</span> 气排球场地与器材 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854308"
+                                                         onclick="toOld('230164868', '685854308', '152351393',0)"
+                                                         href="javascript:;" title="第一章 单元测验"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854308"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854308"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">1.5</span> 第一章 单元测验 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">2</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="二 无球技术">
+                                                                                        二 无球技术 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854275"
+                                                         onclick="toOld('230164868', '685854275', '152351393',0)"
+                                                         href="javascript:;" title="准备姿势与移动"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854275"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854275"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.1</span> 准备姿势与移动 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854309"
+                                                         onclick="toOld('230164868', '685854309', '152351393',0)"
+                                                         href="javascript:;" title="第二章 单元测验"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854309"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854309"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">2.2</span> 第二章 单元测验 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">3</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title=" 三 发球">
+                                                                                         三 发球 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854276"
+                                                         onclick="toOld('230164868', '685854276', '152351393',0)"
+                                                         href="javascript:;" title="正面上手发球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854276"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854276"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.1</span> 正面上手发球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854277"
+                                                         onclick="toOld('230164868', '685854277', '152351393',0)"
+                                                         href="javascript:;" title="勾手大力发球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854277"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854277"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.2</span> 勾手大力发球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854278"
+                                                         onclick="toOld('230164868', '685854278', '152351393',0)"
+                                                         href="javascript:;" title="跳飘球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854278"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854278"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.3</span> 跳飘球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854279"
+                                                         onclick="toOld('230164868', '685854279', '152351393',0)"
+                                                         href="javascript:;" title="侧面下手发球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854279"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854279"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.4</span> 侧面下手发球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854280"
+                                                         onclick="toOld('230164868', '685854280', '152351393',0)"
+                                                         href="javascript:;" title="跳发大力球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854280"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854280"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.5</span> 跳发大力球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854310"
+                                                         onclick="toOld('230164868', '685854310', '152351393',0)"
+                                                         href="javascript:;" title="第三章 单元测验"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854310"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854310"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">3.6</span> 第三章 单元测验 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">4</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="四 接球">
+                                                                                        四 接球 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854281"
+                                                         onclick="toOld('230164868', '685854281', '152351393',0)"
+                                                         href="javascript:;" title="正面双手垫球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854281"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854281"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.1</span> 正面双手垫球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854282"
+                                                         onclick="toOld('230164868', '685854282', '152351393',0)"
+                                                         href="javascript:;" title="搬挡（插托）球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854282"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854282"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.2</span> 搬挡（插托）球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854283"
+                                                         onclick="toOld('230164868', '685854283', '152351393',0)"
+                                                         href="javascript:;" title="抱球、捧球、单手托球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854283"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854283"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.3</span> 抱球、捧球、单手托球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854284"
+                                                         onclick="toOld('230164868', '685854284', '152351393',0)"
+                                                         href="javascript:;" title="背垫球、侧垫球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854284"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854284"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.4</span> 背垫球、侧垫球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854314"
+                                                         onclick="toOld('230164868', '685854314', '152351393',0)"
+                                                         href="javascript:;" title="第四章 单元测验"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854314"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854314"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">4.5</span> 第四章 单元测验 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">5</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="五 传球">
+                                                                                        五 传球 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854285"
+                                                         onclick="toOld('230164868', '685854285', '152351393',0)"
+                                                         href="javascript:;" title="正面双手传球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854285"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854285"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.1</span> 正面双手传球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854286"
+                                                         onclick="toOld('230164868', '685854286', '152351393',0)"
+                                                         href="javascript:;" title="背传球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854286"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854286"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.2</span> 背传球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854287"
+                                                         onclick="toOld('230164868', '685854287', '152351393',0)"
+                                                         href="javascript:;" title="跳传球、调整传球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854287"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854287"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.3</span> 跳传球、调整传球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854288"
+                                                         onclick="toOld('230164868', '685854288', '152351393',0)"
+                                                         href="javascript:;" title="抱传球、侧传球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854288"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854288"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.4</span> 抱传球、侧传球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854315"
+                                                         onclick="toOld('230164868', '685854315', '152351393',0)"
+                                                         href="javascript:;" title="第五章 单元测验"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854315"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854315"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">5.5</span> 第五章 单元测验 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">6</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="六 扣球">
+                                                                                        六 扣球 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854289"
+                                                         onclick="toOld('230164868', '685854289', '152351393',0)"
+                                                         href="javascript:;" title="挥臂鞭打"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854289"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854289"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.1</span> 挥臂鞭打 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854290"
+                                                         onclick="toOld('230164868', '685854290', '152351393',0)"
+                                                         href="javascript:;" title="助跑起跳"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854290"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854290"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.2</span> 助跑起跳 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854291"
+                                                         onclick="toOld('230164868', '685854291', '152351393',0)"
+                                                         href="javascript:;" title="正面扣球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854291"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854291"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.3</span> 正面扣球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854293"
+                                                         onclick="toOld('230164868', '685854293', '152351393',0)"
+                                                         href="javascript:;" title="不同位置扣球"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854293"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854293"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.4</span> 不同位置扣球 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854311"
+                                                         onclick="toOld('230164868', '685854311', '152351393',0)"
+                                                         href="javascript:;" title="第六章 单元测试"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854311"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854311"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">6.5</span> 第六章 单元测试 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">7</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="七 拦网">
+                                                                                        七 拦网 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854294"
+                                                         onclick="toOld('230164868', '685854294', '152351393',0)"
+                                                         href="javascript:;" title="单人拦网"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854294"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854294"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.1</span> 单人拦网 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854295"
+                                                         onclick="toOld('230164868', '685854295', '152351393',0)"
+                                                         href="javascript:;" title="集体拦网"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854295"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854295"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.2</span> 集体拦网 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854312"
+                                                         onclick="toOld('230164868', '685854312', '152351393',0)"
+                                                         href="javascript:;" title="第七章 单元测试"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854312"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854312"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">7.3</span> 第七章 单元测试 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">8</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="八 进攻战术">
+                                                                                        八 进攻战术 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854296"
+                                                         onclick="toOld('230164868', '685854296', '152351393',0)"
+                                                         href="javascript:;" title="阵容配备"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854296"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854296"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.1</span> 阵容配备 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854297"
+                                                         onclick="toOld('230164868', '685854297', '152351393',0)"
+                                                         href="javascript:;" title="位置交换"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854297"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854297"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.2</span> 位置交换 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854298"
+                                                         onclick="toOld('230164868', '685854298', '152351393',0)"
+                                                         href="javascript:;" title="进攻阵型"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854298"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854298"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.3</span> 进攻阵型 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854299"
+                                                         onclick="toOld('230164868', '685854299', '152351393',0)"
+                                                         href="javascript:;" title="快球掩护进攻（一）"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854299"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854299"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.4</span> 快球掩护进攻（一） 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854300"
+                                                         onclick="toOld('230164868', '685854300', '152351393',0)"
+                                                         href="javascript:;" title="快球掩护进攻（二）"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854300"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854300"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.5</span> 快球掩护进攻（二） 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854301"
+                                                         onclick="toOld('230164868', '685854301', '152351393',0)"
+                                                         href="javascript:;" title="一次攻、二次攻"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854301"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854301"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.6</span> 一次攻、二次攻 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854317"
+                                                         onclick="toOld('230164868', '685854317', '152351393',0)"
+                                                         href="javascript:;" title="第八章 单元测验"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854317"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854317"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">8.7</span> 第八章 单元测验 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">9</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="九 防守战术">
+                                                                                        九 防守战术 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854302"
+                                                         onclick="toOld('230164868', '685854302', '152351393',0)"
+                                                         href="javascript:;" title="接发球阵形及进攻"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854302"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854302"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">9.1</span> 接发球阵形及进攻 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854303"
+                                                         onclick="toOld('230164868', '685854303', '152351393',0)"
+                                                         href="javascript:;" title="接扣、吊球防守阵形及进攻"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854303"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854303"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">9.2</span> 接扣、吊球防守阵形及进攻 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854304"
+                                                         onclick="toOld('230164868', '685854304', '152351393',0)"
+                                                         href="javascript:;" title="接拦回球阵形及进攻"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854304"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854304"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">9.3</span> 接拦回球阵形及进攻 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854318"
+                                                         onclick="toOld('230164868', '685854318', '152351393',0)"
+                                                         href="javascript:;" title="第九章 单元测验"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854318"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854318"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">9.4</span> 第九章 单元测验 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+                        <div class="chapter_unit">
+                            <div class="chapter_item">
+                                <div class="catalog_title chapter_Thats_bnt">
+                                    <div class="inputCheck fl firstNode"><input type="checkbox" name="checkbox" value=""/></div>
+                                    <div class="catalog_num fl"><span><i><em style="font-style:normal;">10</em></i></span></div>
+                                    <div class="catalog_name newCatalog_name" tabindex="0">
+                                        <a class="clicktitle">
+                                            <span title="十 竞赛规则与裁判法">
+                                                                                        十 竞赛规则与裁判法 </span>
+                                        </a>
+                                                                        </div>
+                                        <span class="catalog_upDown icon-down catalog_upDown_active"></span>
+                                </div>
+                            </div>
+                            <!-- 第二级开始 -->
+                                <div class="catalog_level" style="display:block;">
+                                    <ul>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854305"
+                                                         onclick="toOld('230164868', '685854305', '152351393',0)"
+                                                         href="javascript:;" title="竞赛规则及裁判法（一）"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854305"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854305"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">10.1</span> 竞赛规则及裁判法（一） 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854306"
+                                                         onclick="toOld('230164868', '685854306', '152351393',0)"
+                                                         href="javascript:;" title="竞赛规则及裁判法（二）"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854306"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854306"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">10.2</span> 竞赛规则及裁判法（二） 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854307"
+                                                         onclick="toOld('230164868', '685854307', '152351393',0)"
+                                                         href="javascript:;" title="竞赛规则及裁判法（三）"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854307"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854307"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">10.3</span> 竞赛规则及裁判法（三） 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                                <li>
+                                                    <div class="chapter_item" id="cur685854319"
+                                                         onclick="toOld('230164868', '685854319', '152351393',0)"
+                                                         href="javascript:;" title="第十章 单元测验"
+>
+                                                        <div class="catalog_title" tabindex="0" aria-labelledby="tab_cur685854319"  role="link">
+                                                            <div class="inputCheck fl"><input type="checkbox" name="checkbox" value="685854319"/></div>
+                                                            <div class="catalog_name newCatalog_name" >
+                                                                <a class="clicktitle">
+                                                                    <span class="catalog_sbar">10.4</span> 第十章 单元测验 
+                                                                </a>
+                                                            </div>
+                                                            <div class="catalog_task">
+
+                                                                            <input type="hidden" value="1" class="knowledgeJobCount"/>
+                                                                            <div class="catalog_jindu catalog_tishi120"><span class="catalog_points_yi">1</span><span class="bntHoverTips">1个待完成任务点<i></i></span></div>
+
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                    <!-- 第三级开始 -->
+                                                    <!-- 第三级结束 -->
+                                                </li>
+                                    </ul>
+                                </div>
+                            <!-- 第二级结束 -->
+                        </div>
+        </div>
+    </div>
+</div>
+    </div>
+<!-- 教材详情 start -->
+<!-- 教材详情 end-->
+<script type="text/javascript" async
+		src="https://fystat-ans.chaoxing.com/log/setlog?personid=485338477&courseId=230164868&classId=152351393&encode=f3fd09fb9844b11fa1ffaa6d36abefec"></script>
+<script src="../js/backtop.min.js" language="javascript" type="text/javascript"></script>
+
+<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc2-ans/js/common/jquery.min.js"></script>
+<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc2-ans/js/common/jquery.nicescroll.min.js"></script><script type="text/javascript" src="/mooc2-ans/js/ServerHost.js"></script>
+<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc2-ans/js/common/poptoast.js?v=2023-1208-1109"></script>
+<script type="text/javascript" src="//mooc-res2.chaoxing.com/mooc2-ans/js/common/poplayout.js?v=2023-1208-1109"></script>
+<script type="text/javascript">
+	var bulletFormat = "";
+	if (bulletFormat != "null" && bulletFormat == "Dot") {
+		$(".catalog_sbar").hide();
+		$(".catalog_num span i em").hide();
+	}
+
+    var curProgress = "";
+    try {
+        curProgress = window.localStorage.getItem("404709561_230164868");
+    } catch (e) {
+    }
+    $('#fanyaChapter').on('click','.chapter_Thats_bnt',function(ev){
+	// $('.chapter_Thats_bnt').click(function(ev){
+		if($(ev.target).hasClass('inputCheck')) return
+		if($(ev.target).hasClass('popSetupBnt')) return
+		var thatsThis = $(this).parent().next()
+		if(thatsThis.is(':visible')){
+			thatsThis.slideUp(300)
+			$(this).find('.catalog_upDown').removeClass('catalog_upDown_active')
+		}else{
+			thatsThis.slideDown(300)
+			$(this).find('.catalog_upDown').addClass('catalog_upDown_active')
+		}
+	})
+	$('#fanyaChapter').on('click', '.chapter_toggle_all', function () {
+		var button = $(this);
+		var levels = $('#fanyaChapter .chapter_td > .chapter_unit > .catalog_level');
+		var collapse = !button.hasClass('is-collapsed');
+		levels.stop(true, true)[collapse ? 'slideUp' : 'slideDown'](300);
+		$('#fanyaChapter .chapter_td > .chapter_unit > .chapter_item .catalog_upDown')
+			.toggleClass('catalog_upDown_active', !collapse);
+		button.toggleClass('is-collapsed', collapse)
+			.find('span').text(button.attr(collapse ? 'data-expand-text' : 'data-collapse-text'));
+	})
+	$(document).on('click','.back_to_top',function(){
+		$('html,body').animate({scrollTop: '0px'}, 300);
+	})
+
+    var isToOldLink = false;
+
+    function initStuStudyProgress() {
+    }
+
+    function toOld(courseid, knowledgeId, clazzid, hidetype) {
+        if(isToOldLink) {
+            return;
+        }
+        if (typeof hidetype == "undefined") {
+            hidetype = 0;
+        }
+		var mooc1Domain = ServerHost.mooc1Domain;
+		var enc = "2fabf8886a7551cd439c0dcdb3e77f9f";
+		var cpi = 485338477;
+		var fanyaVersion = 0;
+        var referUrl = mooc1Domain + "/mycourse/studentstudy?chapterId=" + knowledgeId + "&courseId=" + courseid + "&clazzid=" + clazzid + "&cpi=" + cpi + "&enc=" + enc + "&mooc2=1" + "&hidetype=" + hidetype + "&fanyaVersion=" + fanyaVersion;
+		var transferUrl = mooc1Domain + "/mycourse/transfer?moocId=" + courseid + "&clazzid=" + clazzid + "&linkTime=" + new Date().getTime() + "&ut=s&refer=" + encodeURIComponent(referUrl);
+		top.location.href = transferUrl;
+        isToOldLink = true;
+	}
+    // 学生章节搜索
+    function searchChapterListByName() {
+        var courseId = $("#courseId").val();
+        var clazzId = $("#clazzId").val();
+        var cpi = $("#cpi").val();
+        var searchChapterListByName = document.getElementById('searchChapterListByName').value.trim();
+        var t = Date.now();
+        var jumpUrl = "/mooc2-ans/mycourse/studentcourse?courseid=" + courseId + "&clazzid="
+            + clazzId + "&cpi=" + cpi + "&searchChapterListByName=" + searchChapterListByName + "&searchKeyFlag=1" + "&t=" + t + "&ut=s";
+        reloadPage(jumpUrl);
+    }
+    // 返回上一级全部目录
+    function backToAllChapter() {
+        var courseId = $("#courseId").val();
+        var clazzId = $("#clazzId").val();
+        var cpi = $("#cpi").val();
+        $('#searchChapterListByName').val("")
+        var t = Date.now();
+        var jumpUrl = "/mooc2-ans/mycourse/studentcourse?courseid=" + courseId + "&clazzid="
+                + clazzId + "&cpi=" + cpi  + "&searchKeyFlag=1" + "&t=" + t + "&ut=s";
+        reloadPage(jumpUrl);
+    }
+    //局部刷新页面
+    function reloadPage(jumpUrl) {
+        var courseDataContent = $("#fanyaChapter");
+        var searchChapterListByName = document.getElementById('searchChapterListByName').value.trim();
+        jQuery.ajax({
+            type: "get",
+            url: jumpUrl,
+            dataType: 'html',
+            async: false,
+            success: function (data) {
+                data = data.replace(/(^\s*)|(\s*$)/g, "");
+                courseDataContent.empty();
+                courseDataContent.append(data);
+                var bulletFormat = "";
+                if (bulletFormat != "null" && bulletFormat == "Dot") {
+                    $(".catalog_sbar").hide();
+                    $(".catalog_num span i em").hide();
+                }
+                if (searchChapterListByName == "undefined" || searchChapterListByName === "") {
+                    $("#chapterMsg").html($("#catalog").val())
+                } else {
+                    var countListSearchChapter = document.getElementById('countListSearchChapter').value;
+                    // $("#catalogSelect").attr("href","javascript:;");
+                    $("#chapterMsg").html('<div style="display: inline-block;"><li style="float: left;"><a class="breadcrumb_a" href="javascript:" onClick="backToAllChapter()">全部目录</a></li>' +
+                        '<li style="float: left;">' + ' > 搜索”' + searchChapterListByName + '“的相关结果 共' + countListSearchChapter + '个' + '</li></div>')
+                }
+                initStuStudyProgress();
+            }});
+    }
+    // 搜索框添加 X
+    $('#fanyaChapter').on('input', '.dataSearch_input', function () {
+        var searchValue = $(this).val().trim();
+        if (searchValue == "undefined" || searchValue === "") {
+            $(this).parent().find(".dataSearch_dele").hide()
+        } else {
+            $(this).parent().find(".dataSearch_dele").show()
+        }
+    })
+
+    // $('.dataSearch_dele').click(function(){
+    $('#fanyaChapter').on('click','.dataSearch_dele',function(){
+        $('#searchChapterListByName').val("")
+        // $(this).hide()
+        searchChapterListByName();
+    })
+
+    //回车事件绑定
+    // $('#searchChapterListByName').bind('keyup', function(event) {
+    $('#fanyaChapter').bind('keyup', '#searchChapterListByName', function(event) {
+        if (event.keyCode == "13") {
+            //回车执行查询
+            searchChapterListByName();
+        }
+    });
+    // 教材详情
+    $('.fanyaChapterWhite').on('click','.chapter_textbook',function(ev){
+        if ($('.textbookShowHide').hasClass("detailSuccess")) {
+            $('.textbookShowHide').fullFadeIn();
+            $('.textbookShowHide').addClass('maskFadeOut');
+            $('body').addClass('popOverflow');
+        } else {
+            var cpi = $("#cpi").val();
+            var courseId = $("#courseId").val();
+            $.ajax({
+                type : "get",
+                url : "/mooc2-ans/mycourse/get-textbook-details",
+                dataType :'json',
+                data : {
+                    courseid: courseId,
+                    ut: "s",
+                    cpi: cpi
+                },
+                success: function(data){
+                    if(data.result == 1) {
+                        if ($('.textbookShowHide').length > 0) {
+                            var textbookDetail = data.data;
+                            if (textbookDetail && !$.isEmptyObject(textbookDetail)) {
+                                $(".pop_textbook_h2").text(textbookDetail.courseName);
+                                $(".pop_textbook_pic img").attr("src", textbookDetail.coursePic);
+                                $(".editorCharge").text(textbookDetail.chiefEditor);
+                                $(".publisher").text(textbookDetail.productionUnits);
+                                $(".producer").text(textbookDetail.affiliatedUnits);
+                                $(".isbn").text(textbookDetail.courseIsbn);
+                                $(".edition").text(textbookDetail.publishCount);
+                                $(".price").text(textbookDetail.price || '0');
+                                $('.textbookShowHide').fullFadeIn();
+                                $('.textbookShowHide').addClass('maskFadeOut');
+                                $('body').addClass('popOverflow');
+                                $('.textbookShowHide').addClass("detailSuccess");
+                            } else {
+                                alert('暂无数据');
+                            }
+                        }
+                    } else {
+                        alert('暂无数据');
+                    }
+                }
+            });
+        }
+    })
+    //关闭弹窗
+    $('.popMoveDele').click(function(){
+        $('.popSetupShowHide').fullFadeOut();
+        $('.maskDiv').removeClass('maskFadeOut')
+        $('body').removeClass('popOverflow')
+    })
+
+    // 设置上次观看位置
+    var lastChapter = $("#cur" + curProgress + " .catalog_title .clicktitle");
+    if (lastChapter.length > 0) {
+        var lastTips = '上次阅读';
+        var lastBtn = $("<p class='last-btn'>" + lastTips + "</p>");
+        lastChapter.append(lastBtn);
+    }
+    initStuStudyProgress();
+</script>
+<script>
+    $(function(){
+        $('#chapterFocus').focus();
+        $("#chapterFocus").keydown(function(event) {
+            // 监听侧边栏对应详情页第一个聚焦点
+            var keyCode = event.keyCode || event.which;
+            if (keyCode == 9 && event.shiftKey) {
+                // 侧边栏发消息,聚焦点击过的菜单选项
+                window.parent.postMessage(JSON.stringify({type: 'nav_stu_top_focus'}),"*");
+            }
+        });
+    })
+</script>
+</body>
+</html>

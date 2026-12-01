@@ -1,0 +1,166 @@
+"""作业模块：独立作业板块（老师布置）+ 章节里的 work 任务点。
+
+新版学习通的作业区是跨域 iframe（mooc2/work/list?…&stuenc=…），
+requests 直接请求一律返回「无权限的操作！」，所以列表和题目都走浏览器。
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+from . import endpoints as ep
+from .ai import AIAnswerer
+from .api import ChaoxingAPI, Course
+from .config import Config
+from .logger import get
+from .quiz import QuizResult, answer_questions, detect_type
+
+log = get("homework")
+
+_SUBJECTIVE = re.compile(r"简答|论述|问答|名词解释|计算|分析|案例|讨论|填空")
+
+NO_WORK_HINTS = ("暂无作业", "0/0")
+
+
+@dataclass
+class HomeworkItem:
+    work_id: str
+    title: str
+    text: str = ""
+
+    def __str__(self) -> str:
+        return f"{self.title} (workId={self.work_id})" if self.work_id else self.title
+
+
+def course_entry_url(course: Course) -> str:
+    cpi = course.cpi or course.person_id
+    return (
+        f"{ep.COURSE_MIDDLE}?courseid={course.course_id}&clazzid={course.clazz_id}"
+        f"&cpi={cpi}&ismooc2=1&v=2"
+    )
+
+
+def list_homeworks(player, cfg: Config, course: Course) -> list[HomeworkItem]:
+    """从课程主页的「作业」区拿独立作业列表。"""
+    try:
+        raw_items = player.list_homeworks(course_entry_url(course))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("作业列表获取失败: %s", exc)
+        return []
+
+    out: list[HomeworkItem] = []
+    for it in raw_items:
+        text = str(it.get("text") or "").strip()
+        if not text or any(h in text for h in NO_WORK_HINTS):
+            continue
+        wid = str(it.get("work_id") or "")
+        if not wid:
+            m = re.search(r"(\d{6,})", text)
+            wid = m.group(1) if m else ""
+        title = re.split(r"\s{2,}|截止|截止时间|未交|已交|待做|已完成", text)[0].strip()[:60]
+        if cfg.homework.homework_ids and wid and int(wid) not in set(cfg.homework.homework_ids):
+            continue
+        out.append(HomeworkItem(work_id=wid, title=title or text[:40], text=text))
+    log.info("课程《%s》独立作业 %d 条", course.title, len(out))
+    return out
+
+
+def homework_url(course: Course, item: HomeworkItem) -> str:
+    cpi = course.cpi or course.person_id
+    return (
+        f"{ep.MOOC1}/mooc-ans/work/doHomeWorkNew?courseId={course.course_id}"
+        f"&workId={item.work_id}&classId={course.clazz_id}&oldWorkId={item.work_id}"
+        f"&jobid=work-{item.work_id}&api=1&isphone=false&ut=s&cpi={cpi}"
+    )
+
+
+def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Course, item: HomeworkItem) -> QuizResult:
+    """打开作业页 -> 提取题目 -> AI 作答 -> 存草稿。"""
+    from .quiz import Question, _OPT_SPLIT  # 局部导入避免循环
+
+    res = QuizResult()
+    if not item.work_id:
+        res.message = "没有 workId，跳过"
+        log.warning(res.message)
+        return res
+
+    log.info("作业《%s》 workId=%s", item.title, item.work_id)
+    try:
+        data = player.extract_work(homework_url(course, item))
+    except Exception as exc:  # noqa: BLE001
+        res.message = f"作业页提取失败: {exc}"
+        log.warning(res.message)
+        return res
+
+    items = data.get("items") or []
+    res.total = len(items)
+    if not items:
+        res.message = "作业页没有找到题目节点"
+        log.warning(res.message)
+        return res
+
+    questions: list[Question] = []
+    for i, it in enumerate(items, 1):
+        stem = str(it.get("stem") or "").strip()
+        opts: list[tuple[str, str]] = []
+        for j, o in enumerate(it.get("opts") or []):
+            m = _OPT_SPLIT.match(str(o).strip())
+            if m:
+                opts.append((m.group(1).upper(), m.group(2).strip()[:200]))
+            else:
+                opts.append((chr(ord("A") + j), str(o).strip()[:200]))
+        questions.append(
+            Question(
+                qid=str(it.get("id") or i),
+                qtype=detect_type(str(it.get("type") or "") + " " + stem, len(opts)),
+                stem=stem[:600],
+                options=opts,
+                images=list(it.get("imgs") or []),
+                rect=it.get("rect"),
+            )
+        )
+
+    if cfg.homework.skip_subjective and all(_SUBJECTIVE.search(q.qtype + q.stem) for q in questions):
+        res.message = "全部是主观题且 skip_subjective=true，跳过"
+        log.info(res.message)
+        return res
+
+    from .quiz import ocr_questions
+    from .vision import VisionAnswerer
+
+    shots = ocr_questions(questions, player, cfg)
+    answers = answer_questions(questions, answerer, cfg, player=player, shots=shots,
+                               vision=VisionAnswerer(cfg))
+    res.answers = answers
+    res.answered = sum(1 for a in answers if a.value)
+    res.accepted = sum(1 for a in answers if a.accepted and a.value)
+    res.skipped = res.total - res.accepted
+
+    draft_dir = cfg.storage.data_dir / "homework_drafts"
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    (draft_dir / f"{item.work_id or 'unknown'}.json").write_text(
+        json.dumps(
+            {
+                "work_id": item.work_id,
+                "course": course.key,
+                "title": item.title,
+                "questions": [
+                    {"qid": q.qid, "type": q.qtype, "stem": q.stem, "options": q.options} for q in questions
+                ],
+                "answers": [
+                    {"qid": a.question.qid, "answer": a.value, "confidence": a.confidence, "source": a.source}
+                    for a in answers
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    res.message = (
+        f"作业 {res.total} 题，AI 作答 {res.answered}（达标 {res.accepted}），"
+        f"草稿 data/homework_drafts/{item.work_id}.json"
+    )
+    log.info(res.message)
+    return res
