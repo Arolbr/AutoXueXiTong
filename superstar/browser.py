@@ -587,10 +587,18 @@ class _ProgressLine:
         self.enabled = enabled
         self._last = ""
 
-    def update(self, text: str) -> None:
+    def update(self, text: str, ratio: float | None = None) -> None:
         if not self.enabled:
             return
         self._last = text
+        try:
+            from . import ui
+
+            if ui.active() and ratio is not None:
+                ui.progress("video", ratio, text)
+                return
+        except Exception:  # noqa: BLE001
+            pass
         try:
             sys.stdout.write("\r" + text.ljust(96))
             sys.stdout.flush()
@@ -600,6 +608,14 @@ class _ProgressLine:
     def clear(self) -> None:
         if not self.enabled or not self._last:
             return
+        try:
+            from . import ui
+
+            if ui.active():
+                self._last = ""      # 仪表盘模式下不要往 stdout 擦行，否则会把分栏冲花
+                return
+        except Exception:  # noqa: BLE001
+            pass
         try:
             sys.stdout.write("\r" + " " * 96 + "\r")
             sys.stdout.flush()
@@ -618,6 +634,7 @@ class VideoPlayer:
         port: int | None = None,
         profile_dir: Path | None = None,
         label: str = "",
+        target_id: str = "",
     ):
         self.cfg = cfg
         self.vcfg = cfg.video
@@ -629,6 +646,7 @@ class VideoPlayer:
         self._port = port or self.vcfg.port
         self._profile = Path(profile_dir) if profile_dir else Path(self.vcfg.profile_dir)
         self.label = label
+        self._target_id = target_id      # 非空 = 挂到已有浏览器的一个标签页（不自己启进程）
 
     # ------------------------------------------------------------------ 生命周期 ----
     def __enter__(self) -> "VideoPlayer":
@@ -640,6 +658,14 @@ class VideoPlayer:
 
     def start(self) -> None:
         if self.ws is not None:
+            return
+        if self._target_id:
+            # 挂到同一浏览器的某个标签页：不启动进程、不注入 cookie
+            # （cookie 由宿主浏览器共享，重复注入反而会清掉别人的登录态）
+            url = f"ws://127.0.0.1:{self._port}/devtools/page/{self._target_id}"
+            self.ws = websocket.create_connection(url, timeout=30, suppress_origin=True)
+            self.tab_id = self._target_id
+            log.debug("挂载标签页 %s（端口 %s）", self._target_id[:10], self._port)
             return
         chrome = self.vcfg.chrome_path
         if not Path(chrome).exists():
@@ -688,6 +714,8 @@ class VideoPlayer:
         except Exception:  # noqa: BLE001
             pass
         self.ws = None
+        if self._target_id:
+            return          # 挂载模式：不关宿主浏览器
         if self.proc is not None and not self.vcfg.keep_open:
             try:
                 if sys.platform == "win32":
@@ -765,6 +793,19 @@ class VideoPlayer:
                     return str(res["value"])
                 return ""
         return ""
+
+    def activate(self) -> None:
+        """把本标签页切到前台。
+
+        实测：后台标签页里“继续播放”没问题，但“开始一个新任务”会失败
+        （video.play() 之后 currentTime 一直是 0，Runtime.evaluate 还会超时）。
+        所以每个任务开始前先 bringToFront，启动后再让别的泳道抢焦点。
+        """
+        try:
+            self._send("Page.bringToFront")
+            time.sleep(0.3)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("切换到前台失败（忽略）: %s", exc)
 
     def _navigate(self, url: str) -> None:
         self._send("Network.enable")
@@ -938,34 +979,47 @@ class VideoPlayer:
         rate_override: float | None = None,
         object_id: str = "",
         start_over: bool = False,
+        focus_lock: Any = None,
     ) -> PlayResult:
         res = PlayResult(total=float(duration or 0))
         rate = max(1.0, min(64.0, float(rate_override or self.vcfg.playback_rate)))
         bar = _ProgressLine(show_progress)
 
         log.info("浏览器播放: %s  (时长 %ds, %sx)%s", title[:40], duration, rate, f" [标签 {tab}]" if tab else "")
-        self._navigate(study_url)
-        time.sleep(6)
-        self.inline_captcha()
-        self.dismiss_overlays()
+        # 启动窗口持锁：后台标签页没法“开始”一个新任务（video.play() 后 currentTime 恒为 0），
+        # 所以从导航到 video 就绪这段时间必须独占前台，其它泳道等一会儿再抢焦点。
+        _held = False
+        if focus_lock is not None:
+            focus_lock.acquire()
+            _held = True
+        self.activate()      # 必须在拿到锁之后再切前台，否则导航时可能又被别的泳道抢走
+        try:
+            self._navigate(study_url)
+            time.sleep(6)
+            self.inline_captcha()
+            self.dismiss_overlays()
 
-        # 1) 等待 video 出现（1.5 秒一轮，readyState>=2 才算能播）
-        #    并发时页面加载更慢，加载窗口相应放宽
-        load_to = self.vcfg.load_timeout * (1.6 if self.cfg.video.concurrency > 1 else 1.0)
-        t0 = time.time()
-        found = False
-        while time.time() - t0 < load_to:
-            bar.update(f"  {'░' * 28}   0.0%  加载中…  {title[:28]}")
-            time.sleep(1.5)
-            state = self._read(play=True, rate=rate, target=object_id, seek0=start_over)
-            vids = self._parse(state)
-            if vids and (
-                max(v.get("ready", 0) for v in vids) >= 2
-                or any((v.get("d") or 0) > 0 for v in vids)   # 有 duration 说明元数据已就绪
-            ):
-                found = True
-                log.debug("video 就绪: %s", vids[0])
-                break
+            # 1) 等待 video 出现（1.5 秒一轮，readyState>=2 才算能播）
+            #    并发时页面加载更慢，加载窗口相应放宽
+            load_to = self.vcfg.load_timeout * (1.6 if self.cfg.video.concurrency > 1 else 1.0)
+            t0 = time.time()
+            found = False
+            while time.time() - t0 < load_to:
+                bar.update(f"  {'░' * 28}   0.0%  加载中…  {title[:28]}", ratio=0.0)
+                time.sleep(1.5)
+                state = self._read(play=True, rate=rate, target=object_id, seek0=start_over)
+                vids = self._parse(state)
+                if vids and (
+                    max(v.get("ready", 0) for v in vids) >= 2
+                    or any((v.get("d") or 0) > 0 for v in vids)   # 有 duration 说明元数据已就绪
+                ):
+                    found = True
+                    log.debug("video 就绪: %s", vids[0])
+                    break
+        finally:
+            if _held:
+                focus_lock.release()
+                _held = False
         if not found:
             bar.clear()
             if self.page_face_required():
@@ -1088,9 +1142,11 @@ class VideoPlayer:
                 stalled = 0
                 time.sleep(10)
             time.sleep(2)
-            bar.update(_render_bar(mx, dur, current_rate, title))
+            bar.update(_render_bar(mx, dur, current_rate, title), ratio=(mx / dur) if dur else 0.0)
 
         bar.clear()
+        if _held:
+            focus_lock.release()
         if not res.ok:
             res.note = res.note or f"未播完，停在 {res.played:.0f}/{res.total:.0f}s"
         log.info("播放结束: %s", res.note)
@@ -1222,7 +1278,7 @@ class VideoPlayer:
         log.warning("页面验证码 %s 未被接受", clean)
         return False
 
-    def find_quiz_url(self, study_url: str, max_tabs: int = 6) -> str:
+    def find_quiz_url(self, study_url: str, max_tabs: int = 6, focus_lock: Any = None) -> str:
         """在章节页里翻卡片页（c1/c2/…），找出章节测验的 doHomeWorkNew 地址。
 
         为什么要翻页：一个知识点的卡片分好几页，视频在第一页，
@@ -1336,7 +1392,7 @@ class VideoPlayer:
         return n
 
     def read_document(self, study_url: str, seconds: int = 60, title: str = "",
-                      card_name: str = "", object_id: str = "") -> PlayResult:
+                      card_name: str = "", object_id: str = "", focus_lock: Any = None) -> PlayResult:
         """打开文档/课件任务点并模拟阅读：切卡片 + 滚到底 + 翻到最后一页。
 
         学习通的课件要「看到底」才算完成，所以这里会一直往下滚直到触底，
@@ -1344,6 +1400,11 @@ class VideoPlayer:
         """
         res = PlayResult(total=float(seconds))
         log.info("浏览器阅读: %s (停留 %ds)", title[:40], seconds)
+        _held = False
+        if focus_lock is not None:
+            focus_lock.acquire()
+            _held = True
+        self.activate()
         self._navigate(study_url)
         time.sleep(10)
         self.inline_captcha()
@@ -1355,6 +1416,8 @@ class VideoPlayer:
             clicked = self._eval(JS_OPEN_DOC, 6)
             log.debug("文档卡片点击次数: %s", clicked)
         time.sleep(4)
+        if _held:
+            focus_lock.release()
 
         t0 = time.time()
         bottom_hits = 0

@@ -165,6 +165,7 @@ class Runner:
         if self.cfg.runtime.max_minutes_per_course > 0:
             deadline = t0 + self.cfg.runtime.max_minutes_per_course * 60
 
+        parallel = bool(getattr(self.cfg.runtime, "parallel", False))
         n = max(1, min(4, self.cfg.video.concurrency))
         pending = [
             ch for ch in chapters
@@ -174,7 +175,13 @@ class Runner:
         if skipped:
             log.info("跳过 %d 个已完成章节", skipped)
 
-        if n <= 1 or len(pending) <= 1:
+        if parallel:
+            if n > 1:
+                log.info("并行模式下视频固定 1 路（[video] concurrency 不生效）")
+            from .parallel import LaneRunner
+
+            LaneRunner(self.api, self.ai, self.cfg, self.only).run(course, pending, rep, deadline)
+        elif n <= 1 or len(pending) <= 1:
             for chapter in pending:
                 if deadline and time.time() > deadline:
                     log.warning("达到单课时间上限 %d 分钟，停止本课", self.cfg.runtime.max_minutes_per_course)
@@ -209,8 +216,8 @@ class Runner:
                     if res.done > 0:
                         rep.chapters_done += 1
 
-        # 作业
-        if self.cfg.task.do_homework and (not self.only or "homework" in self.only):
+        # 作业（并行模式下由作业泳道在课程开始时就去跑）
+        if (not parallel) and self.cfg.task.do_homework and (not self.only or "homework" in self.only):
             try:
                 self.run_homeworks(course, rep)
             except (RedirectionToLogin, CaptchaBlocked):

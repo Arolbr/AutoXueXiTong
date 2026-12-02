@@ -42,6 +42,8 @@ data/cookies.json
 data/face.jpg
 data/answers.sqlite3
 data/answers.sqlite3.bak-*
+data/answers.sqlite3-shm
+data/answers.sqlite3-wal
 data/report.json
 data/captcha/
 data/captcha*.png

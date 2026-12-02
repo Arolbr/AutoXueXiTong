@@ -1,0 +1,423 @@
+"""多泳道并行：视频 / 文档+音频 / 章节测验 / 作业 各占一条线程。
+
+关键取舍（12-02 实测得出）：
+    * 「一个 Chrome + 多个标签页」：视频切到后台标签页会继续播放、服务端也正常记 playTime；
+      但**后台标签页不能开始一个新任务**（play() 后 currentTime 一直是 0，evaluate 还会超时），
+      所以每个任务开始前先 Page.bringToFront 把它切到前台。
+    * 「多个 Chrome 实例」：实测同账号下并行开 4 个浏览器，视频任务点会连续
+      「video 元素消失（重试 20 次仍无）」；改用单浏览器多标签后恢复正常。
+      -> 所以这里统一用 TabPool，一个浏览器进程，每条泳道一个标签页。
+
+分工：
+    * 视频     -> 主线程，串行一条泳道
+    * 文档音频 -> 线程 lane-doc（可以跑到视频前面，处理 1.3/1.4…）
+    * 章节测验 -> 线程 lane-quiz（mArg 里的 quiz + 第二页卡片里的章测）
+    * 作业     -> 线程 lane-hw（课程一开始就并行去刷，不再等所有章节跑完）
+
+同步点：
+    * 任务点清单由主线程用 requests 扫（便宜），塞进各条队列；
+    * 泳道只负责执行，结果按章节汇总；
+    * 全部收工后再统一查一次「服务端剩余任务点」，避免把没做完的记成完成。
+"""
+from __future__ import annotations
+
+import queue
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import requests
+import websocket
+
+from .api import CaptchaBlocked, ChaoxingAPI, Chapter, Course
+from .browser import VideoPlayer
+from .config import Config
+from .logger import get
+from .tasks import (
+    ChapterResult,
+    TaskStat,
+    play_audio,
+    play_video,
+    read_document,
+)
+
+log = get("lane")
+
+
+class TabPool:
+    """一个 Chrome，多条泳道各一个标签页。"""
+
+    def __init__(self, cfg: Config, api: ChaoxingAPI):
+        self.cfg = cfg
+        self.api = api
+        # 注意：tab() 会在持锁状态下调 host()，必须用可重入锁，否则第一次建标签页就死锁
+        self._lock = threading.RLock()
+        # 启动焦点锁：同一时刻只允许一条泳道“开始新任务”
+        self.focus = threading.Lock()
+        self._host: VideoPlayer | None = None
+        self._tabs: dict[str, VideoPlayer] = {}
+
+    def _cookies(self) -> dict[str, str]:
+        return {c.name: c.value for c in self.api.s.s.cookies}
+
+    def host(self) -> VideoPlayer:
+        with self._lock:
+            if self._host is None:
+                p = VideoPlayer(self.cfg, self._cookies(), label="host")
+                p.start()
+                self._host = p
+            return self._host
+
+    def tab(self, name: str) -> VideoPlayer:
+        with self._lock:
+            if name in self._tabs:
+                return self._tabs[name]
+            host = self.host()
+            tab = requests.put(
+                f"http://127.0.0.1:{host._port}/json/new?about:blank", timeout=8
+            ).json()
+            p = VideoPlayer(self.cfg, {}, port=host._port, target_id=tab["id"], label=name)
+            p.start()
+            self._tabs[name] = p
+            log.debug("泳道 %s 使用标签页 %s", name, tab["id"][:10])
+            return p
+
+    def close(self) -> None:
+        with self._lock:
+            for p in self._tabs.values():
+                try:
+                    p.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._tabs.clear()
+            if self._host is not None:
+                try:
+                    self._host.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._host = None
+
+
+class LaneRunner:
+    """一门课内的四泳道调度。"""
+
+    def __init__(self, api: ChaoxingAPI, ai: Any, cfg: Config, only: set[str] | None = None):
+        self.api = api
+        self.ai = ai
+        self.cfg = cfg
+        self.only = only or set()
+        self.pool = TabPool(cfg, api)
+
+        self.q_doc: queue.Queue = queue.Queue()
+        self.q_quiz: queue.Queue = queue.Queue()
+        self.q_hw: queue.Queue = queue.Queue()
+
+        self.stop = threading.Event()
+        self.block_msg = ""
+        self.lock = threading.Lock()
+        self.stats: dict[str, list[TaskStat]] = {}
+        self.chapters: dict[str, Chapter] = {}
+        self.hw_total = 0
+        self.hw_submitted = 0
+        self.hw_saved = 0
+
+    # ------------------------------------------------------------------ 记录 ----
+    def _record(self, chapter: Chapter, st: TaskStat) -> None:
+        with self.lock:
+            key = str(chapter.knowledge_id)
+            self.chapters[key] = chapter
+            self.stats.setdefault(key, []).append(st)
+
+    def _block(self, msg: str) -> None:
+        with self.lock:
+            if not self.block_msg:
+                self.block_msg = msg
+        self.stop.set()
+        log.error("⛔ %s", msg)
+
+    # ------------------------------------------------------------------ 作业 ----
+    def _homework_lane(self) -> None:
+        from . import homework as hw_mod
+
+        while not self.stop.is_set():
+            course = self.q_hw.get()
+            if course is None:
+                return
+            try:
+                from . import ui
+
+                ui.task_start("hw", course.title)
+                player = self.pool.tab("hw")
+                with self.pool.focus:
+                    items = hw_mod.list_homeworks(player, self.cfg, course)
+                with self.lock:
+                    self.hw_total += len(items)
+                for item in items:
+                    if self.stop.is_set():
+                        return
+                    try:
+                        with self.pool.focus:
+                            res = hw_mod.run_homework_browser(player, self.ai, self.cfg, course, item)
+                    except CaptchaBlocked as exc:
+                        self._block(f"作业《{item.title}》触发风控: {exc}")
+                        return
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("作业《%s》异常: %s", item.title, exc)
+                        continue
+                    with self.lock:
+                        if res.submitted:
+                            self.hw_submitted += 1
+                        elif res.saved:
+                            self.hw_saved += 1
+                    self.api.s.human_sleep()
+            except CaptchaBlocked as exc:
+                self._block(f"作业板块触发风控: {exc}")
+                return
+            except Exception as exc:  # noqa: BLE001
+                log.warning("作业板块失败: %s", exc)
+            try:
+                from . import ui
+
+                ui.task_done("hw", True, f"已交 {self.hw_submitted} / 草稿 {self.hw_saved}")
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ------------------------------------------------------------------ 文档 ----
+    def _document_lane(self) -> None:
+        while not self.stop.is_set():
+            item = self.q_doc.get()
+            if item is None:
+                return
+            course, ch, job = item
+            try:
+                from . import ui
+
+                ui.task_start("doc", job.title)
+                player = self.pool.tab("doc")
+                player.activate()
+                fn = read_document if job.kind == "document" else play_audio
+                if job.kind == "document":
+                    st = fn(self.api, self.cfg, course, ch, job, player=player,
+                            focus_lock=self.pool.focus)
+                else:
+                    st = fn(self.api, self.cfg, course, ch, job)
+            except CaptchaBlocked as exc:
+                self._block(f"文档任务点触发风控: {exc}")
+                return
+            except Exception as exc:  # noqa: BLE001
+                st = TaskStat(kind=job.kind, title=job.title, note=f"异常: {exc}")
+                log.warning("文档《%s》异常: %s", job.title[:24], exc)
+            self._record(ch, st)
+            try:
+                from . import ui
+
+                ui.task_done("doc", st.ok, st.note)
+            except Exception:  # noqa: BLE001
+                pass
+            self.api.s.human_sleep()
+
+    # ------------------------------------------------------------------ 章测 ----
+    def _quiz_work(self, player, course, ch, quiz_jobs) -> None:
+        """一条章节里的全部测验：mArg 给的 + 第二页卡片里的。"""
+        from .quiz import run_quiz_browser
+
+        done: set[str] = set()
+        for job in quiz_jobs:
+            if self.stop.is_set():
+                return
+            wid = job.job_id or str((job.extra.get("card") or {}).get("workid", ""))
+            if not wid:
+                continue
+            res = run_quiz_browser(player, self.api, self.ai, self.cfg, course, ch, wid, title=job.title)
+            done.add(wid)
+            self._record(ch, TaskStat(
+                kind="quiz", title=job.title,
+                ok=res.accepted > 0 and res.submitted,
+                skipped=res.accepted == 0 or res.already,
+                note=res.message, submitted=res.submitted,
+                saved=res.saved, blocked=res.blocked, score=res.score,
+            ))
+            self.api.s.human_sleep()
+
+        if self.cfg.quiz.engine == "browser":
+            url = player.find_quiz_url(self.api.study_url(course, ch))
+            if url:
+                m = re.search(r"workId=(\d+)", url)
+                wid = m.group(1) if m else ""
+                if wid and wid not in done:
+                    log.info("章节《%s》发现章测 %s，作答中", ch.title[:16], wid)
+                    res = run_quiz_browser(player, self.api, self.ai, self.cfg, course, ch, wid,
+                                           title=f"章节测验 {wid}", quiz_url=url)
+                    self._record(ch, TaskStat(
+                        kind="quiz", title=f"章节测验 {wid}",
+                        ok=res.accepted > 0 and res.submitted,
+                        skipped=res.accepted == 0 or res.already,
+                        note=res.message, submitted=res.submitted,
+                        saved=res.saved, blocked=res.blocked, score=res.score,
+                    ))
+
+    def _quiz_lane(self) -> None:
+        while not self.stop.is_set():
+            item = self.q_quiz.get()
+            if item is None:
+                return
+            course, ch, quiz_jobs = item
+            try:
+                from . import ui
+
+                ui.task_start("quiz", ch.title)
+                player = self.pool.tab("quiz")
+                with self.pool.focus:
+                    player.activate()
+                    self._quiz_work(player, course, ch, quiz_jobs)
+            except CaptchaBlocked as exc:
+                self._block(f"章节测验触发风控: {exc}")
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._record(ch, TaskStat(kind="quiz", title=f"章节测验 {ch.title[:12]}", note=f"异常: {exc}"))
+                log.warning("章节《%s》测验异常: %s", ch.title[:20], exc)
+            try:
+                from . import ui
+
+                ui.task_done("quiz", True, ch.title)
+            except Exception:  # noqa: BLE001
+                pass
+            self.api.s.human_sleep()
+
+    # ------------------------------------------------------------------ 主流程 ----
+    def run(self, course: Course, pending: list[Chapter], rep: Any, deadline: float | None = None) -> None:
+        threads = [
+            threading.Thread(target=self._document_lane, name="lane-doc", daemon=True),
+            threading.Thread(target=self._quiz_lane, name="lane-quiz", daemon=True),
+            threading.Thread(target=self._homework_lane, name="lane-hw", daemon=True),
+        ]
+        dash = None
+        if getattr(self.cfg.runtime, "color", True):
+            try:
+                from . import ui
+                from .logger import use_dashboard
+
+                ui.set_course(f"{course.title}  [{course.key}]")
+                use_dashboard()
+                dash = ui.Dashboard()
+                dash.start()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("仪表盘启动失败，退回普通输出: %s", exc)
+                dash = None
+
+        for t in threads:
+            t.start()
+        log.info("并行泳道已启动：视频(主) / 文档 / 章测 / 作业（1 个浏览器，多标签页）")
+
+        if self.cfg.task.do_homework and (not self.only or "homework" in self.only):
+            self.q_hw.put(course)
+
+        try:
+            for ch in pending:
+                if self.stop.is_set():
+                    break
+                if deadline and time.time() > deadline:
+                    rep.failed.append(f"时间上限中断于《{ch.title}》")
+                    break
+                try:
+                    jobs = self.api.get_jobs(course, ch)
+                except CaptchaBlocked:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("章节《%s》任务点拉取失败: %s", ch.title[:20], exc)
+                    rep.failed.append(f"{ch.title}: 任务点拉取失败 {exc}")
+                    continue
+
+                doc_ok = (not self.only) or bool(self.only & {"document", "audio", "doc"})
+                if doc_ok and (self.cfg.task.do_document or self.cfg.task.do_audio):
+                    for job in jobs:
+                        if job.kind == "document" and self.cfg.task.do_document:
+                            self.q_doc.put((course, ch, job))
+                        elif job.kind == "audio" and self.cfg.task.do_audio:
+                            self.q_doc.put((course, ch, job))
+
+                if self.cfg.task.do_quiz and ((not self.only) or "quiz" in self.only):
+                    self.q_quiz.put((course, ch, [j for j in jobs if j.kind == "quiz"]))
+
+                if self.cfg.task.do_video and ((not self.only) or "video" in self.only):
+                    for job in jobs:
+                        if job.kind != "video":
+                            continue
+                        if self.cfg.task.skip_finished and job.finished:
+                            self._record(ch, TaskStat(kind="video", title=job.title, ok=True,
+                                                      skipped=True, note="已完成，跳过"))
+                            continue
+                        if self.stop.is_set():
+                            break
+                        try:
+                            from . import ui
+
+                            ui.task_start("video", job.title)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        try:
+                            player = self.pool.tab("video")
+                            player.activate()
+                            st = play_video(self.api, self.cfg, course, ch, job, player=player,
+                                            focus_lock=self.pool.focus)
+                        except CaptchaBlocked as exc:
+                            self._block(f"视频任务点触发风控: {exc}")
+                            break
+                        except Exception as exc:  # noqa: BLE001
+                            st = TaskStat(kind="video", title=job.title, note=f"异常: {exc}")
+                            log.warning("视频《%s》异常: %s", job.title[:24], exc)
+                        self._record(ch, st)
+                        try:
+                            from . import ui
+
+                            ui.task_done("video", st.ok, st.note)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self.api.s.human_sleep()
+        finally:
+            for q in (self.q_doc, self.q_quiz, self.q_hw):
+                q.put(None)
+            for t in threads:
+                t.join()
+            self.pool.close()
+            log.info("并行泳道已收工")
+            if dash is not None:
+                dash.stop()
+                try:
+                    from .logger import restore_console
+
+                    restore_console()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        # ---- 汇总到课程报告 ----
+        for key, stats in list(self.stats.items()):
+            ch = self.chapters[key]
+            cr = ChapterResult(chapter=ch)
+            cr.stats = stats
+            rep.merge(cr)
+            if cr.done > 0:
+                rep.chapters_done += 1
+        rep.homework_total += self.hw_total
+        rep.homework_submitted += self.hw_submitted
+        rep.homework_saved += self.hw_saved
+
+        if self.block_msg:
+            raise CaptchaBlocked(self.block_msg)
+
+        # ---- 统一复查：服务端剩余任务点 ----
+        for ch in pending:
+            try:
+                page = self.api.s.get(self.api.study_url(course, ch),
+                                      referer=self.api.study_url(course, ch))
+                for c in (self.api._parse_chapters(page.text or "") if page.text else []):
+                    if str(c.knowledge_id) == str(ch.knowledge_id):
+                        ch.job_count = c.job_count
+                        ch.finished = c.finished
+                        if c.job_count > 0:
+                            log.warning("章节《%s》仍有 %d 个任务点未完成", ch.title[:22], c.job_count)
+                        break
+            except Exception as exc:  # noqa: BLE001
+                log.debug("复查章节失败: %s", exc)

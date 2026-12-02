@@ -108,7 +108,8 @@ def _solve_captcha(api: ChaoxingAPI, referer: str) -> bool:
     return False
 
 
-def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job) -> TaskStat:
+def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job,
+               player: VideoPlayer | None = None, focus_lock: Any = None) -> TaskStat:
     st = TaskStat(kind="video", title=job.title)
 
     # 1) 时长与 dtoken（ananas/status，k 必须是学校 id）
@@ -133,7 +134,7 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
     # 2) 浏览器真实播放（推荐）：16x 不行就逐级降速，直到服务端确认
     if cfg.video.engine == "browser":
         try:
-            player = get_player(cfg, api)
+            player = player or get_player(cfg, api)
             url = api.study_url(course, chapter)
             # 预检：study 页可能被风控 302 到 antispiderShowVerify.ac。
             # 不先查这个，浏览器会在验证页上干等 45 秒然后报「没找到 video」。
@@ -185,6 +186,7 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                     # 降速重试必须从 0 真播：播放器会用服务端记住的位置续播，
                     # 不拉回 0 的话「1.0x 重播」几十秒就报完成，服务端什么都没收到。
                     start_over=start_over,
+                    focus_lock=focus_lock,
                 )
 
             last_res = None
@@ -295,7 +297,8 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
 
 
 # ====================================================================== 文档 ====
-def read_document(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job) -> TaskStat:
+def read_document(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job,
+                  player: VideoPlayer | None = None, focus_lock: Any = None) -> TaskStat:
     st = TaskStat(kind="document", title=job.title)
     wait = max(1, cfg.task.doc_read_seconds)
 
@@ -307,9 +310,10 @@ def read_document(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapte
 
     if cfg.video.engine == "browser":
         try:
-            player = get_player(cfg, api)
+            player = player or get_player(cfg, api)
             res = player.read_document(api.study_url(course, chapter), wait, job.title,
-                                       card_name=job.title, object_id=str(job.object_id or ""))
+                                       card_name=job.title, object_id=str(job.object_id or ""),
+                                       focus_lock=focus_lock)
             st.ok = res.ok
             st.note = res.note
             return st

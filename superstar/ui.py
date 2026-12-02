@@ -1,0 +1,154 @@
+"""并行模式的控制台仪表盘：上方四条泳道，下方日志。
+
+为什么需要它：
+    并行起来以后，四条泳道的日志 + 视频进度条会挤在同一个终端里互相覆盖，
+    完全看不清谁在干什么。这里用 rich 的 Layout 做分栏：
+        视频 | 文档 | 章节测验 | 作业
+        ------------------------------
+        日志（滚动）
+    进度条也不再往 stdout 刷，而是画进「视频」那一栏。
+"""
+from __future__ import annotations
+
+import threading
+from collections import deque
+
+from rich.console import Console
+from rich.layout import Layout
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+LANES = (("video", "视频"), ("doc", "文档"), ("quiz", "章节测验"), ("hw", "作业"))
+LOG_LINES = 14
+
+
+class State:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.lanes = {
+            key: {"title": "等待中", "detail": "", "ratio": 0.0, "done": 0, "fail": 0, "active": False}
+            for key, _ in LANES
+        }
+        self.logs: deque[str] = deque(maxlen=500)
+        self.active = False
+        self.course = ""
+
+
+STATE = State()
+
+
+def active() -> bool:
+    return STATE.active
+
+
+def set_course(title: str) -> None:
+    with STATE.lock:
+        STATE.course = title
+
+
+def update(lane: str, **kw) -> None:
+    with STATE.lock:
+        st = STATE.lanes.get(lane)
+        if st is not None:
+            st.update(kw)
+
+
+def task_start(lane: str, title: str) -> None:
+    update(lane, title=title[:38], detail="进行中", active=True, ratio=0.0)
+
+
+def progress(lane: str, ratio: float, text: str) -> None:
+    with STATE.lock:
+        st = STATE.lanes.get(lane)
+        if st is not None:
+            st["ratio"] = max(0.0, min(1.0, float(ratio)))
+            st["detail"] = text.strip()[:46]
+            st["active"] = True
+
+
+def task_done(lane: str, ok: bool = True, detail: str = "") -> None:
+    with STATE.lock:
+        st = STATE.lanes.get(lane)
+        if st is None:
+            return
+        if ok:
+            st["done"] += 1
+        else:
+            st["fail"] += 1
+        st["active"] = False
+        st["ratio"] = 0.0
+        st["detail"] = detail[:46]
+
+
+def push_log(line: str) -> None:
+    with STATE.lock:
+        STATE.logs.append(line)
+
+
+class Dashboard:
+    """rich Live 仪表盘；在后台线程里按 4Hz 刷新。"""
+
+    def __init__(self) -> None:
+        self.console = Console()
+        self._live: Live | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+
+    # ---------------------------------------------------------------- 渲染 ----
+    def _render(self) -> Layout:
+        with STATE.lock:
+            cells = []
+            for key, name in LANES:
+                st = dict(STATE.lanes[key])
+                body = Text()
+                body.append(f"{st['title']}\n", style="bold")
+                style = "cyan" if st["active"] else "grey62"
+                body.append(f"{st['ratio'] * 100:5.1f}%", style=style)
+                body.append(f"   完成 {st['done']}   失败 {st['fail']}\n", style="grey62")
+                body.append(st["detail"], style="grey50")
+                cells.append(Panel(body, title=name, border_style="green" if st["active"] else "grey37"))
+            logs = "\n".join(list(STATE.logs)[-LOG_LINES:])
+            course = STATE.course
+
+        grid = Table.grid(expand=True)
+        for _ in cells:
+            grid.add_column(ratio=1)
+        grid.add_row(*cells)
+
+        layout = Layout()
+        layout.split_column(
+            Layout(Panel(grid, title=f"课程：{course}" if course else "并行泳道", border_style="cyan"), size=8),
+            Layout(Panel(Text(logs, style="grey70"), title="日志", border_style="grey37")),
+        )
+        return layout
+
+    # ---------------------------------------------------------------- 生命周期 ----
+    def start(self) -> None:
+        with STATE.lock:
+            STATE.active = True
+        self._live = Live(self._render(), console=self.console, refresh_per_second=4, screen=True)
+        self._live.start()
+        self._thread = threading.Thread(target=self._loop, name="dashboard", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(0.25):
+            try:
+                assert self._live is not None
+                self._live.update(self._render())
+            except Exception:  # noqa: BLE001
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        if self._live is not None:
+            try:
+                self._live.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        with STATE.lock:
+            STATE.active = False

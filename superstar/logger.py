@@ -66,5 +66,43 @@ def setup(log_dir: Path, level: str = "INFO", color: bool = True, keep_days: int
     return root
 
 
+class _UiHandler(logging.Handler):
+    """把日志推进仪表盘的日志区，而不是直接打到 stdout（否则会把分栏冲乱）。"""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            from . import ui
+
+            ui.push_log(self.format(record))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_saved_handlers: list[logging.Handler] = []
+
+
+def use_dashboard() -> None:
+    """并行仪表盘接管控制台输出。"""
+    root = logging.getLogger("superstar")
+    for h in list(root.handlers):
+        if isinstance(h, TimedRotatingFileHandler):
+            continue
+        root.removeHandler(h)
+        _saved_handlers.append(h)
+    h = _UiHandler()
+    h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+    root.addHandler(h)
+
+
+def restore_console() -> None:
+    root = logging.getLogger("superstar")
+    for h in list(root.handlers):
+        if isinstance(h, _UiHandler):
+            root.removeHandler(h)
+    for h in _saved_handlers:
+        root.addHandler(h)
+    _saved_handlers.clear()
+
+
 def get(name: str) -> logging.Logger:
     return logging.getLogger(f"superstar.{name}")
