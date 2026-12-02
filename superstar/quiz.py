@@ -317,6 +317,31 @@ def questions_from_items(items: list[dict[str, Any]]) -> list[Question]:
 
 
 # ====================================================================== 作答 ====
+_REVIEW_JS = r"""(()=>{
+  const t=document.body?document.body.innerText:'';
+  const marks=/我的答案\s*[:：]|正确答案\s*[:：]|答案解析\s*[:：]/.test(t);
+  const boxes=document.querySelectorAll('.answerBg, .answerBg2').length;
+  return JSON.stringify({marks:marks, boxes:boxes});
+})()"""
+
+
+def review_state(player: Any, ctx: int | None) -> tuple[bool, int]:
+    """页面是不是「答案回顾/已提交」视图：(有答案标记, 可点选项框数量)。
+
+    只看文案不够：真正的作答页也可能出现「我的答案」占位；
+    只看选项框也不够：有的题型本来就没有 answerBg。
+    两个条件一起用才准：有答案标记 + 一个可点选项都没有 = 已交过。
+    """
+    raw = player.eval_in_ctx(ctx, _REVIEW_JS, 12) if ctx else player._eval(_REVIEW_JS, 12)
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return bool(data.get("marks")), int(data.get("boxes") or 0)
+
+
 def answer_questions(
     questions: list[Question],
     answerer: AIAnswerer,
@@ -392,15 +417,39 @@ def ocr_questions(questions: list[Question], player: Any, cfg: Config) -> dict[i
     return shots
 
 
+_OCR_HEADER = re.compile(
+    r"题量\s*[:：]?\s*\d|满分\s*[:：]?\s*\d|作答时间|作业暂时保存|智能分析"
+    r"|我的答案\s*[:：]|正确答案\s*[:：]|答案解析\s*[:：]"
+)
+_OCR_ANCHOR = re.compile(
+    r"\d{1,3}\s*[.、．]\s*[（(【]\s*(?:单选题|多选题|判断题|不定项|填空题|简答题|论述题"
+    r"|名词解释|计算题|分析题|案例|多项选择|单项选择)"
+)
+
+
 def _clean_ocr(text: str) -> str:
-    """去掉答题框工具栏带来的噪声（"第一空：国可上传附件" 这类）。"""
+    """去掉答题框工具栏和卷头带来的噪声，只留题干主体。
+
+    第 1 题的截图常常把整张卷子的卷头（题量/满分/作答时间）一起截进来，
+    这类文本一旦覆盖掉本来干净的 DOM 题干，就会把卷头写进题库 key
+    （下次命中直接给出卷头对应的错误答案），所以这里必须挡掉。
+    """
     for junk in ("上传附件", "[填空题]", "(填空题)", "【填空题】"):
         text = text.replace(junk, "")
     # 答题框区域从「第一空：」「第二空：」开始，后面都是编辑器的图标噪声
     text = re.split(r"第[一二三四五六七八九十]空\s*[：:]", text)[0]
     # 去掉残留的单字碎片（OCR 把图标识别成「国」「回」「力」这类）
     text = re.sub(r"(?<=[\u4e00-\u9fa5])(国可|国回|力回鸟|回白|国)(?=[\u4e00-\u9fa5])", "", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+
+    # 卷头污染：从第一个「题号.(题型)」处切；切不到就整段作废，保留原 DOM 题干
+    m = _OCR_ANCHOR.search(text)
+    if m and m.start() > 0:
+        text = text[m.start():]
+    elif m is None and _OCR_HEADER.search(text):
+        return ""
+    text = re.sub(r"^\s*\d{1,3}\s*[.、．]\s*", "", text)
+    return text.strip()
 
 
 def build_submit_payload(answers: list[Answer]) -> dict[str, Any]:
@@ -520,7 +569,13 @@ def run_quiz_browser(
         return res
     _t.sleep(cfg.video.load_timeout / 3 + 10)
 
-    ctx = player.find_frame_ctx("doHomeWorkNew", timeout=25)
+    ctx = player.find_frame_ctx("doHomeWorkNew", timeout=15)
+    if not ctx:
+        # 有的章节页默认停在别的任务点上，测验 iframe 不会自动加载：
+        # 点一下测验卡片再找一次（找不到就算了，下面还有整页兜底）
+        if player.open_work_card(work_id):
+            _t.sleep(6)
+            ctx = player.find_frame_ctx("doHomeWorkNew", timeout=25)
     raw = ""
     if ctx:
         raw = player.eval_in_ctx(ctx, JS_WORK_PICK, 25)
@@ -541,8 +596,22 @@ def run_quiz_browser(
     if dropped:
         log.warning("有 %d 个题目节点没提到题干（卷头/容器节点），已跳过", dropped)
     if not items:
-        res.message = "页面上没有找到题目节点（可能这一节没有测验）"
+        if player.page_face_required():
+            res.message = "本课需要先在手机 APP 完成人脸采集，网页端无法继续"
+        elif player.page_blocked():
+            res.message = "章节页被风控拦到验证页，需要先过验证码"
+        else:
+            res.message = "页面上没有找到题目节点（可能这一节没有测验，或测验卡片没点开）"
         log.warning(res.message)
+        return res
+
+    # 已提交过的测验打开的是「答案回顾」页：有「我的答案/正确答案」标记，
+    # 而且一个可点的选项框都没有。这种页面不能当新题重做——白填一遍还会记成失败。
+    marks, boxes = review_state(player, ctx)
+    if marks and boxes == 0:
+        res.already = True
+        res.message = "该测验已提交过（页面是答案回顾页），跳过"
+        log.info(res.message)
         return res
 
     questions = questions_from_items(items)

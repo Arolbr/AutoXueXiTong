@@ -103,6 +103,12 @@ check('单选题型', st3.type==='单选题', st3.type);
 check('单选题干', st3.stem.indexOf('下列统计工作过程中')===0, st3.stem);
 check('bracket 带分值', (st3.bracket||'').indexOf('20分')>=0, st3.bracket);
 
+// 答案回顾页：题干带「我的答案：」，类型括号是「【简答题]】」这种畸形写法
+const review='2. 【简答题]】请简述WAMP环境的组成，我的答案：WAMP由Windows、Apache组成。正确答案：略';
+const st6=splitType(cleanStem(review));
+check('回顾页题型', st6.type==='简答题', st6.type);
+check('回顾页题干截断', st6.stem==='请简述WAMP环境的组成，', st6.stem);
+
 console.log('== 3. optPairs（旧实现在这翻车）==');
 function bg(letter, text){
   const span=E('span', {'data':letter}, letter, []);
@@ -121,6 +127,22 @@ const pairs2=optPairs(qEl2);
 check('mark_letter 两项', pairs2.length===2, pairs2);
 check('mark_letter 字母', pairs2.map(p=>p.k).join('')==='AB', pairs2.map(p=>p.k));
 check('mark_letter 文本', pairs2[0].v==='对', pairs2[0].v);
+
+// 判断题的真实结构：span.num_option 的 data 是 true/false，字母在 span 文本里
+function judgeBg(letter, val, flag){
+  return E('div', {'class':'clearfix answerBg'}, letter+' '+val, [
+    E('span', {'class':'num_option fl', 'data':flag}, letter, []),
+    E('div', {'class':'fl answer_p'}, val, []),
+  ]);
+}
+const qJudge=E('div', {'class':'questionLi'}, '', [judgeBg('A','对','true'), judgeBg('B','错','false')]);
+const pj=optPairs(qJudge);
+check('判断题 2 个选项', pj.length===2, pj);
+check('判断题字母 A/B（不是 T/F）', pj.map(p=>p.k).join('')==='AB', pj.map(p=>p.k));
+check('判断题文本 对/错', pj[0].v==='对' && pj[1].v==='错', pj);
+const jb=qJudge.querySelectorAll('.answerBg');
+check('对 -> 正确', judgeValue(_textOf(jb[0]))==='正确', _textOf(jb[0]));
+check('错 -> 错误', judgeValue(_textOf(jb[1]))==='错误', _textOf(jb[1]));
 
 console.log('== 4. stemOf（优先非卷头候选）==');
 const qel=E('div', {'class':'questionLi'}, header+'1.(单选题) 下列哪个是 Python 关键字？',

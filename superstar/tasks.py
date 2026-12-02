@@ -357,7 +357,7 @@ def handle_job(
                     kind="quiz",
                     title=job.title,
                     ok=res.accepted > 0 and res.submitted,
-                    skipped=res.accepted == 0,
+                    skipped=res.accepted == 0 or res.already,
                     note=res.message,
                     submitted=res.submitted,
                     saved=res.saved,

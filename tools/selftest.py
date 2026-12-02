@@ -170,6 +170,37 @@ check("q5 多选", qs_sim[4].qtype == "multiple", qs_sim[4].qtype)
 check("q5 选项 A-E", [k for k, _ in qs_sim[4].options] == list("ABCDE"), qs_sim[4].options)
 check("题分读到", qs_sim[4].score == 20, qs_sim[4].score)
 
+print("== 10. OCR 文本清洗（别把卷头写进题干）==")
+from superstar.quiz import _clean_ocr  # noqa: E402
+
+ocr_bad = "作业暂时保存提交2026年秋季学期知识测试题题量:60满分：100作答时间：11-02 15:48至2027-01-02 16:48一.单选题（83分）1. (单选题)《习近平法治思想学习纲要》指出，习近平法治思想是( )最新成果。"
+ocr_ok = _clean_ocr(ocr_bad)
+check("卷头被切掉", "题量" not in ocr_ok and "作答时间" not in ocr_ok, ocr_ok)
+check("题干保留", ocr_ok.startswith("(单选题)") or "习近平法治思想" in ocr_ok, ocr_ok)
+# 只有卷头、连题目锚点都没有 → 整段作废（调用方会保留原 DOM 题干）
+check("纯卷头作废", _clean_ocr("题量:5 满分：100 作答时间:10-13 12:00") == "",
+      _clean_ocr("题量:5 满分：100 作答时间:10-13 12:00"))
+check("正常 OCR 不受影响", _clean_ocr("1.(单选题) 下列哪个是关键字？ A. list B. def") != "")
+
+print("== 11. 报告统计口径 ==")
+from superstar.api import Chapter  # noqa: E402
+from superstar.runner import CourseReport  # noqa: E402
+from superstar.tasks import ChapterResult, TaskStat  # noqa: E402
+
+rep = CourseReport(title="T", key="1:2")
+cr = ChapterResult(chapter=Chapter(knowledge_id="1", title="ch"))
+cr.stats = [
+    TaskStat(kind="quiz", title="q1", ok=True, submitted=True, note="提交=True；页面=已提交"),
+    TaskStat(kind="quiz", title="q2", ok=False, blocked=True, note="已阻止提交"),
+    TaskStat(kind="quiz", title="q3", ok=True, note="只填不交"),
+    TaskStat(kind="video", title="v", ok=True),
+]
+rep.merge(cr)
+check("quiz_done 计 2", rep.quiz_done == 2, rep.quiz_done)
+check("quiz_submitted 认字段不认文案", rep.quiz_submitted == 1, rep.quiz_submitted)
+check("video_done 计 1", rep.video_done == 1, rep.video_done)
+check("失败只记真失败", len(rep.failed) == 1, rep.failed)
+
 print()
 print("失败项:", FAIL)
 sys.exit(1 if FAIL else 0)

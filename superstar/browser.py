@@ -219,9 +219,12 @@ const _TYPE_WORDS='单选题|多选题|判断题|不定项|多项选择|单项�
 const _ANCHOR=new RegExp('\\d{1,3}\\s*[.、．]\\s*[（(【]\\s*(?:'+_TYPE_WORDS+')');
 const _SECTION=new RegExp('[一二三四五六七八九十]{1,2}\\s*[.、．]\\s*[（(【]?\\s*(?:'+_TYPE_WORDS+')');
 const _HEADER_RE=/题量\s*[:：]\s*\d|满分\s*[:：]\s*\d|作答时间|作业暂时保存|智能分析/;
+// 答案回顾页/详情页才会出现的标记：题干到这儿就该截断
+const _ANSWER_MARK=/我的答案\s*[:：]|正确答案\s*[:：]|答案解析\s*[:：]|参考答案\s*[:：]/;
 function splitType(raw){
   const s=(raw||'').replace(/\s+/g,' ').trim();
-  const m=s.match(/^[（(【]\s*([^）)】]{1,16})[)）】]\s*/);
+  // 括号里可能是「简答题]」这种畸形写法，所以 ] 也要排除
+  const m=s.match(/^[（(【]\s*([^）)】\]]{1,16})[)）】\]]+\s*/);
   if(m && new RegExp('('+_TYPE_WORDS+')').test(m[1])){
     return {type:m[1].replace(/\s*[,，].*$/,'').trim(), bracket:m[1],
             stem:s.slice(m[0].length).trim()};
@@ -250,6 +253,9 @@ function cleanStem(raw){
   sg.lastIndex=from;
   const ns=sg.exec(s);
   if(ns && ns.index>0) s=s.slice(0,ns.index);
+  // 回顾页的「我的答案：」「正确答案：」不是题干的一部分
+  const am=s.match(_ANSWER_MARK);
+  if(am && am.index>0) s=s.slice(0,am.index);
   s=s.replace(/^\s*\d{1,3}\s*[.、．]\s*/,'');
   s=s.replace(/^[\s,，、.。:：;；]+/,'');
   return s.trim();
@@ -261,17 +267,41 @@ function headerJunk(s){
   return _HEADER_RE.test(t) && !/\d\s*[.、．]\s*[（(【]/.test(t);
 }
 function _letterOf(bg){
-  let l='';
+  // 选择题：<span class="num_option" data="A">A</span>
+  // 判断题：<span class="num_option" data="true">A</span> —— data 是布尔值，
+  //        真正能当字母用的只有 span 自己的文本。旧实现直接读 data，
+  //        把 true 当成字母 "T"，后面 _textOf 就剥不掉前缀，判断题全灭。
+  const pick=s=>{
+    const t=String((s&&s.innerText)||'').replace(/\s+/g,'').toUpperCase();
+    return /^[A-Z]$/.test(t) ? t : '';
+  };
+  try{
+    const sp=bg.querySelector('span.num_option');
+    const l=pick(sp);
+    if(l) return l;
+  }catch(e){}
   try{
     const sp=bg.querySelector('span[data]');
-    if(sp) l=sp.getAttribute('data')||'';
+    const l=pick(sp);
+    if(l) return l;
+    const d=String(sp.getAttribute('data')||'').replace(/[^A-Za-z]/g,'').toUpperCase();
+    if(d.length===1) return d;
   }catch(e){}
-  if(!l){ try{ l=bg.getAttribute('data')||''; }catch(e){} }
-  return String(l||'').trim().toUpperCase().replace(/[^A-Z]/g,'').slice(0,1);
+  try{
+    const m=String(bg.innerText||'').replace(/\s+/g,' ').trim()
+      .match(/^([A-Za-z])(?:\s|[、.．:：)）])/);
+    if(m) return m[1].toUpperCase();
+  }catch(e){}
+  try{
+    const d=String(bg.getAttribute('data')||'').replace(/[^A-Za-z]/g,'').toUpperCase();
+    if(d.length===1) return d;
+  }catch(e){}
+  return '';
 }
 function _textOf(bg){
   let t=(bg.innerText||'').replace(/\s+/g,' ').trim();
   const l=_letterOf(bg);
+  // 前缀可能是 "A"、"A."、"A "、"A、" 各种写法，统一剥掉
   if(l && t.toUpperCase().indexOf(l)===0) t=t.slice(l.length);
   t=t.replace(/^[\s、.．:：)）]+/,'').trim();
   const m=t.match(/^([A-Za-z])\s*[、.．:：)）]\s*(.*)$/);
@@ -892,7 +922,9 @@ class VideoPlayer:
                 break
         if not found:
             bar.clear()
-            if self.page_blocked():
+            if self.page_face_required():
+                res.note = "本课需要先在手机 APP 完成人脸采集，网页端无法继续"
+            elif self.page_blocked():
                 res.note = "页面被风控拦到验证页（需要先过验证码）"
             else:
                 res.note = "页面里没找到 video（可能本节没有视频任务点或加载超时）"
@@ -1292,6 +1324,52 @@ class VideoPlayer:
             k in txt
             for k in ("验证码", "安全验证", "操作异常", "请完成验证", "antispider", "滑动验证")
         )
+
+    def page_face_required(self) -> bool:
+        """当前页面是不是「人脸采集」拦截页。
+
+        有的课强制人脸核验，网页端只会显示一个二维码让你去 APP 采集，
+        这种页面里永远不会有 video / 题目，必须单独报出来，
+        否则日志里就是含糊的「没找到 video / 没找到题目」。
+        """
+        txt = self.page_text(600)
+        return any(k in txt for k in ("人脸信息采集", "人脸采集", "人脸识别", "请使用手机APP"))
+
+    def open_work_card(self, work_id: str) -> int:
+        """在章节页里点开测验卡片（有些页面不会自动加载 doHomeWorkNew）。
+
+        返回点击次数；0 表示没找到可点的卡片。
+        """
+        if not work_id:
+            return 0
+        js = """(()=>{
+          const wid=__WID__;
+          let n=0;
+          document.querySelectorAll('iframe').forEach(f=>{
+            const d=(f.getAttribute('data')||'').replace(/&amp;/g,'&');
+            if(d.indexOf(wid)>=0){
+              const box=f.closest('[onclick]')||f.parentElement||f;
+              try{ box.click(); n++; }catch(e){}
+              try{ f.click(); n++; }catch(e){}
+            }
+          });
+          document.querySelectorAll('[onclick*="'+wid+'"],[data*="'+wid+'"]').forEach(e=>{
+            try{ e.click(); n++; }catch(x){}
+          });
+          if(!n){
+            document.querySelectorAll('.tabtags span,.posCatalog_select,li,a').forEach(e=>{
+              const t=(e.innerText||'').replace(/\\s+/g,'').trim();
+              if(/^(章节测验|测验|考试|测试|Exam)$/i.test(t)){ try{ e.click(); n++; }catch(x){} }
+            });
+          }
+          return n;
+        })()""".replace("__WID__", json.dumps(str(work_id)))
+        try:
+            n = int(str(self._eval(js, 8)).strip() or 0)
+        except ValueError:
+            n = 0
+        log.info("点测验卡片: %d 次", n)
+        return n
 
     def list_homeworks(self, course_entry_url: str) -> list[dict[str, Any]]:
         """打开课程主页 → 点「作业」→ 从 work/list iframe 里提取作业条目。"""
