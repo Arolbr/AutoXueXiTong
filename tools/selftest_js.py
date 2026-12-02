@@ -171,8 +171,7 @@ check('章测判断题文本', pjq[0].v==='对' && pjq[1].v==='错', pjq);
 check('章测字母 A-D', pq.map(p=>p.k).join('')==='ABCD', pq.map(p=>p.k));
 check('章测文本', pq[0].v==='北约' && pq[2].v==='联合国', pq);
 
-console.log('== 4. stemOf（优先非卷头候选）==');
-const qel=E('div', {'class':'questionLi'}, header+'1.(单选题) 下列哪个是 Python 关键字？',
+console.log('== 4. stemOf（优先非卷头候选）==');const qel=E('div', {'class':'questionLi'}, header+'1.(单选题) 下列哪个是 Python 关键字？',
              [E('div', {'class':'Zy_TItle'}, header, [])]);
 const st4=stemOf(qel);
 check('跳过卷头取真题干', st4.stem.indexOf('下列哪个')===0, st4);
@@ -237,6 +236,27 @@ def main() -> int:
 
     print()
     rc = node_run(HARNESS + JS_UTIL + TESTS, "unit")
+
+    # 页面内验证码（.zc_table）的 JS 是写在方法里的，这里用桩把字符串捞出来做语法检查
+    print("\n== 5. 页面验证码 JS 语法 ==")
+    from types import SimpleNamespace
+
+    from superstar.browser import VideoPlayer
+
+    fake_cfg = SimpleNamespace(video=SimpleNamespace(port=1, profile_dir=Path(".")))
+    p = VideoPlayer(fake_cfg, {})
+    captured: list[str] = []
+    p._eval = lambda js, budget=0: (captured.append(js), "")[1]
+    p._call = lambda *a, **k: {}
+    p._zc_present()
+    p._zc_shot()
+    p._zc_fill("AB12")
+    p._zc_refresh()
+    for i, js in enumerate(captured):
+        r = node_check(js, f"zc{i}")
+        bad += 1 if r else 0
+        print(f"  {'ok  ' if not r else 'FAIL'} zc{i}")
+
     return 1 if (bad or rc) else 0
 
 

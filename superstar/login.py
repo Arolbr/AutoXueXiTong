@@ -35,6 +35,7 @@ class Login:
         self.s = session
         self.cfg = cfg
         self.result: dict[str, Any] = {}
+        self._captcha_rounds = 0   # 验证码最多折腾 2 轮，避免无限递归
 
     # ------------------------------------------------------------------ 主流程 ----
     def run(self, force: bool = False) -> dict[str, Any]:
@@ -132,7 +133,12 @@ class Login:
             log.info("fanyalogin 通过: %s", msg or "验证通过")
             return True
         if "验证码" in msg:
-            code = self._solve_captcha(required=True)
+            if self._captcha_rounds >= 2:
+                log.warning("验证码已试了 2 轮仍不通过，放弃本次登录")
+                return False
+            self._captcha_rounds += 1
+            # 第一轮先让机器识别，第二轮直接让人输入
+            code = self._solve_captcha(required=True, manual_only=self._captcha_rounds >= 2)
             if code:
                 return self._fanyalogin(captcha=code)
         log.warning("fanyalogin 返回失败: %s", msg or self.result)
@@ -246,45 +252,66 @@ class Login:
         return {}
 
     # ------------------------------------------------------------------ 验证码 ----
-    def _solve_captcha(self, required: bool = False) -> str:
+    def _solve_captcha(self, required: bool = False, manual_only: bool = False) -> str:
+        """拿登录验证码：先本地 OCR，识别不出来再让人输（都带重试）。"""
         if self.cfg.account.captcha_mode == "none":
             if required:
                 raise LoginError("需要图形验证码，但 captcha_mode=none")
             return ""
-        try:
-            r = self.s.get(
-                ep.LOGIN_CAPTCHA,
-                params={"t": int(time.time() * 1000)},
-                referer=ep.LOGIN_PAGE,
-            )
-            if r.status_code != 200 or not r.content:
-                return ""
-            d = self.cfg.account.captcha_dir
-            d.mkdir(parents=True, exist_ok=True)
-            # 文件名带毫秒：同名文件被反复覆盖时，看图程序不会刷新，
-            # 用户看到的还是上一张图，输进去必然错
-            stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
-            path = d / f"login-{stamp}.png"
-            path.write_bytes(r.content)
-            console().print(f"[yellow]需要验证码，图片已保存:[/yellow] {path}")
-            try:
-                import os
-                import subprocess
-                import sys
 
-                if sys.platform == "win32":
-                    os.startfile(str(path))  # noqa: S606
-                else:
-                    subprocess.Popen(["xdg-open", str(path)])  # noqa: S603,S607
-            except Exception:  # noqa: BLE001
-                pass
-            if not (sys.stdin and sys.stdin.isatty()):
-                log.error("当前不是交互式终端，无法手动输入登录验证码；请在命令行窗口里运行")
+        for attempt in range(1, 3):
+            try:
+                r = self.s.get(
+                    ep.LOGIN_CAPTCHA,
+                    params={"t": int(time.time() * 1000) + attempt},
+                    referer=ep.LOGIN_PAGE,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("登录验证码取图失败(%d/2): %s", attempt, exc)
+                time.sleep(1.0)
+                continue
+            if r.status_code != 200 or not (r.content or b""):
+                log.warning("登录验证码图片异常(%d/2): %s", attempt, r.status_code)
+                time.sleep(1.0)
+                continue
+
+            # 1) 自动识别（和 9010 验证码共用 ddddocr）
+            if not manual_only:
+                code = ""
+                try:
+                    from .captcha import _engine, _normalize_code
+
+                    txt = _engine().classification(r.content) or ""
+                    code = _normalize_code(txt)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("登录验证码自动识别失败: %s", exc)
+                if len(code) >= 3:
+                    log.info("登录验证码自动识别: %s（第 %d 次）", code, attempt)
+                    return code
+                log.warning("登录验证码自动识别未成功，转人工（第 %d 次）", attempt)
+
+            # 2) 人工输入（120 秒超时，不会挂死）
+            try:
+                from .captcha import _normalize_code, _prompt_manual, _save_and_open
+
+                if not (sys.stdin and sys.stdin.isatty()):
+                    log.error("当前不是交互式终端，无法手动输入登录验证码；请在命令行窗口里运行")
+                    return ""
+                p = _save_and_open(r.content)
+                raw, timed_out = _prompt_manual(p, attempt, 120)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("登录验证码人工输入失败: %s", exc)
                 return ""
-            return input("请输入图上的验证码（回车跳过）: ").strip()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("验证码获取失败: %s", exc)
-            return ""
+            if timed_out and not raw:
+                # 人不在就别再换图了，直接放弃本次登录（重跑即可）
+                log.error("120 秒没有输入登录验证码，已停止")
+                return ""
+            clean = _normalize_code(raw)
+            if len(clean) >= 3:
+                return clean
+            log.warning("输入的不是验证码（%r），换一张重来", raw)
+
+        return ""
 
 
 def ensure_login(session: ChaoxingSession, cfg: Config, force: bool = False) -> dict[str, Any]:

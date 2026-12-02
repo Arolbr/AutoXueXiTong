@@ -11,6 +11,7 @@ studentstudy 页面，递归进入 iframe 找到 <video>，设置倍速并播放
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import random
@@ -99,18 +100,20 @@ JS_WALK = """(()=>{
             if(v.paused){ const p=v.play(); if(p&&p.catch) p.catch(()=>{}); }
             // 重播：播放器会用服务端记住的进度恢复位置，
             // 不拉回 0 的话「降速重播」几十秒就报完成，服务端根本没收看到新进度。
-            // 注意两点：
+            // 注意三点：
             //   1) 不要调 v.load()：load 之后播放器会再恢复一次进度，等于白拉；
-            //   2) 拉回成功（看到 currentTime 落到 0~5s）就收手，
-            //      否则正常播放跑过 30s 又会被反复拉回开头。
-            if(SEEK0 && !v.__seekDone){
+            //   2) 必须等 metadata 就绪（duration>0）再判断，否则加载瞬间
+            //      currentTime 还是 0，会被误判成「已经在开头」而永久关闭重播；
+            //   3) 只有真的看到 currentTime 落在 0~5s，才算重播成功。
+            if(SEEK0){
+              const loaded=(v.duration||0) > 0 && v.readyState >= 1;
               if(!v.__seekTries) v.__seekTries=0;
-              if(v.currentTime > 30 && v.__seekTries < 10){
+              if(loaded && v.currentTime > 30 && v.__seekTries < 10){
                 try{ v.currentTime=0; }catch(e){}
                 v.__seekTries++;
                 try{ const p=v.play(); if(p&&p.catch) p.catch(()=>{}); }catch(e){}
-              }else if(v.currentTime <= 5){
-                v.__seekDone=true;
+              }else if(loaded && v.currentTime <= 5){
+                v.__fromZero=true;
               }
             }
           }
@@ -120,6 +123,7 @@ JS_WALK = """(()=>{
                     d:Math.round((v.duration||0)*10)/10,
                     max:Math.round((v.__maxT||v.currentTime||0)*10)/10,
                     ended: !!v.__ended,
+                    fz: !!v.__fromZero, st: v.__seekTries||0,
                     r:v.readyState, paused:v.paused, rate:REAL});
         }
       });
@@ -983,6 +987,8 @@ class VideoPlayer:
         last_t = 0.0
         stalled = 0
         reloads = 0
+        steps = 0          # 连续小步推进的次数（真播的特征）
+        jumps = 0          # 一次跳很大（播放器恢复进度的特征）
         current_rate = rate
         while time.time() < deadline:
             if time.time() - last_progress > idle_limit:
@@ -1024,6 +1030,18 @@ class VideoPlayer:
 
             # 完成判定用「历史最大进度」和 ended 事件，不依赖当前帧
             if ended or (dur > 0 and mx >= max(1.0, dur - 3)):
+                # 重播场景：如果播放器把进度恢复到结尾，几秒钟就能"播完"，
+                # 这种"完成"是假的，服务端也不会记新进度 —— 直接判无效。
+                # 判据：真播是一路小步推进（steps 多、jumps 0）；
+                #       恢复进度是一次大跳变（jumps>=1，或 steps 少得可怜）。
+                if start_over and dur > 60 and (jumps > 0 or steps < 5):
+                    res.note = (
+                        f"重播没有真正从 0 播放（正常推进 {steps} 次、跳变 {jumps} 次），"
+                        "播放器把进度恢复到了结尾，本次判定无效"
+                    )
+                    res.ok = False
+                    log.warning(res.note)
+                    break
                 res.ok = True
                 res.note = f"播放完成 {mx:.0f}/{dur:.0f}s @{current_rate}x"
                 # 关键：不要立刻 pause。页面每 ~40s 上报一次，结束时还会补发一条
@@ -1036,6 +1054,11 @@ class VideoPlayer:
             if mx <= last_t + 0.2:
                 stalled += 1
             else:
+                delta = mx - last_t
+                if delta > 120:
+                    jumps += 1
+                else:
+                    steps += 1
                 stalled = 0
                 last_t = mx
                 last_progress = time.time()
@@ -1084,115 +1107,120 @@ class VideoPlayer:
         return self._eval(expr, budget=8)
 
     # ------------------------------------------------------------------ 文档 ----
-    def inline_captcha(self) -> bool:
-        """处理章节页里的「请输入验证码」弹窗（.zc_table）。
+    # ---------------------------------------------------------- 页面内验证码 ----
+    _ZC_PRESENT = ("(()=>{const t=document.querySelector('.zc_table');"
+                   "return (t && t.offsetParent!==null) ? '1' : '';})()")
+    _ZC_RECT = ("(()=>{const t=document.querySelector('.zc_table'); if(!t) return '';"
+                "const img=t.querySelector('img'); if(!img) return '';"
+                "const r=img.getBoundingClientRect();"
+                "return JSON.stringify({x:Math.round(r.left+(window.scrollX||0)),"
+                "y:Math.round(r.top+(window.scrollY||0)),"
+                "w:Math.round(r.width),h:Math.round(r.height)});})()")
 
-        这个弹窗不点掉，卡片 iframe 就不会加载：找 video、点课件、滚动全在空页面上做，
-        表现就是「视频没找到 / 文档读了但不计数 / 任务点一直剩 1 个」。
-        流程：截验证码图 -> 本地 OCR -> 写入输入框 -> 点确定 -> 复查弹窗是否消失。
-        """
-        present = self._eval(
-            "(()=>{const t=document.querySelector('.zc_table');"
-            "return (t && t.offsetParent!==null) ? '1' : '';})()", 6)
-        if str(present).strip() != "1":
-            return False
+    def _zc_present(self) -> bool:
+        return str(self._eval(self._ZC_PRESENT, 6)).strip() == "1"
 
-        rect_raw = self._eval(
-            "(()=>{const t=document.querySelector('.zc_table'); if(!t) return '';"
-            "const img=t.querySelector('img'); if(!img) return '';"
-            "const r=img.getBoundingClientRect();"
-            "return JSON.stringify({x:Math.round(r.left+(window.scrollX||0)),"
-            "y:Math.round(r.top+(window.scrollY||0)),"
-            "w:Math.round(r.width),h:Math.round(r.height)});})()", 8)
+    def _zc_shot(self) -> str:
+        raw = self._eval(self._ZC_RECT, 8)
         try:
-            rect = json.loads(rect_raw) if rect_raw else {}
+            rect = json.loads(raw) if raw else {}
         except ValueError:
             rect = {}
         w, h = int(rect.get("w", 0)), int(rect.get("h", 0))
         if w < 20 or h < 10:
-            log.warning("页面验证码弹窗找不到图片，跳过")
-            return False
-
-        shot = self._call("Page.captureScreenshot", {"format": "png", "clip": {
+            return ""
+        r = self._call("Page.captureScreenshot", {"format": "png", "clip": {
             "x": max(0, int(rect.get("x", 0))), "y": max(0, int(rect.get("y", 0))),
-            "width": min(600, w), "height": min(300, h), "scale": 1}}, 20)
-        b64 = str(shot.get("result", {}).get("data", ""))
-        if not b64:
-            return False
-        try:
-            from .ocr import get_ocr
+            "width": min(600, w), "height": min(300, h), "scale": 2}}, 20)
+        return str((r.get("result") or {}).get("data", ""))
 
-            code = (get_ocr(True).recognize(b64) or "").strip()
-            code = "".join(ch for ch in code if ch.isalnum())[:6]
-        except Exception as exc:  # noqa: BLE001
-            log.debug("验证码 OCR 失败: %s", exc)
-            return False
-        if len(code) < 3:
-            log.warning("页面验证码识别失败（%r），跳过", code)
-            return False
-
+    def _zc_fill(self, code: str) -> bool:
         js = r"""(()=>{
           const t=document.querySelector('.zc_table');
-          if(!t) return 0;
+          if(!t) return '';
           const inp=t.querySelector('input');
           const btn=[...t.querySelectorAll('a,button,input[type=button],span')]
             .find(b=>/^(确定|确认|提交)$/.test((b.innerText||b.value||'').trim()));
-          if(!inp || !btn) return 0;
+          if(!inp || !btn) return '';
           inp.value=__CODE__;
           inp.setAttribute('value', __CODE__);
           try{ inp.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
           try{ inp.dispatchEvent(new Event('change',{bubbles:true})); }catch(e){}
           btn.click();
-          return 1;
+          return '1';
         })()""".replace("__CODE__", json.dumps(code))
-        if str(self._eval(js, 10)).strip() != "1":
-            log.warning("页面验证码弹窗结构不认识，填不进去")
+        return str(self._eval(js, 10)).strip() == "1"
+
+    def _zc_refresh(self) -> bool:
+        js = r"""(()=>{
+          const t=document.querySelector('.zc_table');
+          if(!t) return '';
+          const hit=[...t.querySelectorAll('a,span,img,button,div')]
+            .find(e=>/看不清|换一张|刷新/.test(((e.innerText||'')+(e.title||'')).trim()));
+          if(!hit) return '';
+          try{ hit.click(); return '1'; }catch(e){ return ''; }
+        })()"""
+        return str(self._eval(js, 8)).strip() == "1"
+
+    def inline_captcha(self, max_auto: int = 3) -> bool:
+        """处理章节页里的「请输入验证码」弹窗（.zc_table）。
+
+        这个弹窗不点掉，卡片 iframe 就不会加载：找 video、点课件、滚动全在空页面上做，
+        表现就是「视频没找到 / 文档读了但不计数 / 任务点一直剩 1 个」。
+
+        流程：截图 -> 本地 OCR -> 填入 -> 确定 -> 复查弹窗是否消失。
+        失败会点「看不清」换图重试 max_auto 次；仍然不行才转人工（带超时）。
+        """
+        if not self._zc_present():
             return False
 
-        time.sleep(3)
-        gone = self._eval(
-            "(()=>{const t=document.querySelector('.zc_table');"
-            "return (t && t.offsetParent!==null) ? '' : '1';})()", 8)
-        if str(gone).strip() == "1":
-            log.info("页面验证码已通过")
-            return True
-        log.warning("页面验证码 %s 未被接受", code)
-        return False
+        for attempt in range(1, max_auto + 1):
+            shot = self._zc_shot()
+            code = ""
+            if shot:
+                try:
+                    from .ocr import get_ocr
 
-    def find_quiz_url(self, study_url: str, max_tabs: int = 6) -> str:
-        """在章节页里翻卡片页（c1/c2/…），找出章节测验的 doHomeWorkNew 地址。
+                    raw = get_ocr(True).recognize(shot) or ""
+                    code = "".join(ch for ch in raw if ch.isalnum())[:6]
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("页面验证码 OCR 失败: %s", exc)
+            if code and self._zc_fill(code):
+                time.sleep(3)
+                if not self._zc_present():
+                    log.info("页面验证码已通过（第 %d/%d 次）", attempt, max_auto)
+                    return True
+                log.warning("页面验证码 %s 未被接受（第 %d/%d 次）", code, attempt, max_auto)
+            else:
+                log.warning("页面验证码识别失败（第 %d/%d 次）", attempt, max_auto)
+            # 换一张图再试：不换图的话识别率再高也没用
+            if not self._zc_refresh():
+                time.sleep(2)
 
-        为什么要翻页：一个知识点的卡片分好几页，视频在第一页，
-        章节测验常常在第二页，而 `knowledge/cards` 的 mArg 里只给当前页的附件，
-        所以光看接口永远发现不了它。
-        """
+        # ---- 自动失败 -> 人工兜底（带 120 秒超时，不会挂死）----
+        shot = self._zc_shot()
+        if not shot:
+            log.warning("页面验证码拿不到图，跳过")
+            return False
         try:
-            self._navigate(study_url)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("打开章节页失败: %s", exc)
-            return ""
-        time.sleep(12)
-        self.inline_captcha()
-        self.dismiss_overlays()
+            from .captcha import _normalize_code, _prompt_manual, _save_and_open
 
-        url = self.chapter_quiz_url()
-        if url:
-            return url
-        for idx in range(1, max_tabs + 1):
-            clicked = self._eval(
-                "(()=>{const e=document.querySelector('.c%d');"
-                "if(!e) return '0'; try{ e.click(); return '1'; }catch(x){ return '0'; }})()" % idx,
-                8,
-            )
-            if str(clicked).strip() != "1":
-                continue
-            time.sleep(4)
-            self.dismiss_overlays()
-            url = self.chapter_quiz_url()
-            if url:
-                log.info("第 %d 页发现章节测验", idx)
-                return url
-        return ""
+            p = _save_and_open(base64.b64decode(shot))
+            code, _timed_out = _prompt_manual(p, 1, 120)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("页面验证码人工输入失败: %s", exc)
+            return False
+        clean = _normalize_code(code)
+        if len(clean) < 3:
+            log.warning("没有输入页面验证码，跳过")
+            return False
+        if self._zc_fill(clean):
+            time.sleep(3)
+            if not self._zc_present():
+                log.info("页面验证码（手动）已通过")
+                return True
+        log.warning("页面验证码 %s 未被接受", clean)
+        return False
 
     def dismiss_overlays(self) -> int:
         """点掉「继续学习 / 去学习 / 我知道了」这类挡在前面的弹窗。
@@ -1849,6 +1877,8 @@ class VideoPlayer:
                         "ended": bool(d.get("ended")),
                         "paused": bool(d.get("paused")),
                         "ready": int(d.get("r") or 0),
+                        "from_zero": bool(d.get("fz")),
+                        "seek_tries": int(d.get("st") or 0),
                     }
                 )
             except (TypeError, ValueError):
