@@ -144,6 +144,33 @@ const jb=qJudge.querySelectorAll('.answerBg');
 check('对 -> 正确', judgeValue(_textOf(jb[0]))==='正确', _textOf(jb[0]));
 check('错 -> 错误', judgeValue(_textOf(jb[1]))==='错误', _textOf(jb[1]));
 
+// 章节测验的真实结构：ul.Zy_ulTop > li，字母在 input[value]，文本在 a.after
+function quizLi(letter, text){
+  return E('li', {'class':'font-cxsecret before-after'}, letter+' '+text, [
+    E('label', {'class':'fl before'}, letter, [E('input', {'value':letter}, '', [])]),
+    E('a', {'class':'fl after'}, text, []),
+  ]);
+}
+const qQuiz=E('div', {'class':'TiMu singleQuesId'}, '', [
+  E('ul', {'class':'Zy_ulTop w-top fl'}, '', [quizLi('A','北约'), quizLi('B','华约'), quizLi('C','联合国'), quizLi('D','欧盟')]),
+]);
+const pq=optPairs(qQuiz);
+check('章测 4 个选项', pq.length===4, pq);
+// 判断题：ul.Zy_ulBottom > li，文本 对/错，input value 是 true/false
+function judgeLi(text, flag){
+  return E('li', {'class':''}, text, [
+    E('label', {'class':''}, text, [E('b', {'class':''}, text, []), E('input', {'value':flag}, '', [])]),
+  ]);
+}
+const qj=E('div', {'class':'TiMu singleQuesId'}, '', [
+  E('ul', {'class':'Zy_ulBottom clearfix'}, '', [judgeLi('对','true'), judgeLi('错','false')]),
+]);
+const pjq=optPairs(qj);
+check('章测判断题 2 项', pjq.length===2, pjq);
+check('章测判断题文本', pjq[0].v==='对' && pjq[1].v==='错', pjq);
+check('章测字母 A-D', pq.map(p=>p.k).join('')==='ABCD', pq.map(p=>p.k));
+check('章测文本', pq[0].v==='北约' && pq[2].v==='联合国', pq);
+
 console.log('== 4. stemOf（优先非卷头候选）==');
 const qel=E('div', {'class':'questionLi'}, header+'1.(单选题) 下列哪个是 Python 关键字？',
              [E('div', {'class':'Zy_TItle'}, header, [])]);

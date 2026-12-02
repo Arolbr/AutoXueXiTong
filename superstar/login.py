@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import random
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -260,7 +261,10 @@ class Login:
                 return ""
             d = self.cfg.account.captcha_dir
             d.mkdir(parents=True, exist_ok=True)
-            path = d / f"captcha_{int(time.time())}.png"
+            # 文件名带毫秒：同名文件被反复覆盖时，看图程序不会刷新，
+            # 用户看到的还是上一张图，输进去必然错
+            stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
+            path = d / f"login-{stamp}.png"
             path.write_bytes(r.content)
             console().print(f"[yellow]需要验证码，图片已保存:[/yellow] {path}")
             try:
@@ -274,7 +278,10 @@ class Login:
                     subprocess.Popen(["xdg-open", str(path)])  # noqa: S603,S607
             except Exception:  # noqa: BLE001
                 pass
-            return input("请输入验证码（回车跳过）: ").strip()
+            if not (sys.stdin and sys.stdin.isatty()):
+                log.error("当前不是交互式终端，无法手动输入登录验证码；请在命令行窗口里运行")
+                return ""
+            return input("请输入图上的验证码（回车跳过）: ").strip()
         except Exception as exc:  # noqa: BLE001
             log.warning("验证码获取失败: %s", exc)
             return ""

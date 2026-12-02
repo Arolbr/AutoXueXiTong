@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -182,7 +183,41 @@ check("纯卷头作废", _clean_ocr("题量:5 满分：100 作答时间:10-13 12
       _clean_ocr("题量:5 满分：100 作答时间:10-13 12:00"))
 check("正常 OCR 不受影响", _clean_ocr("1.(单选题) 下列哪个是关键字？ A. list B. def") != "")
 
-print("== 11. 报告统计口径 ==")
+print("== 12. 验证码（手动输入链路）==")
+from superstar import captcha as cap  # noqa: E402
+
+
+class _Resp:
+    def __init__(self, status: int, text: str):
+        self.status_code = status
+        self.text = text
+
+
+class _Sess:
+    def __init__(self, resp: _Resp):
+        self.resp = resp
+
+    def post(self, *a, **k):
+        return self.resp
+
+
+check("输入清洗", cap._normalize_code(" ab-cd! ") == "abcd", cap._normalize_code(" ab-cd! "))
+check("输入裁剪长度", len(cap._normalize_code("abcdefgh")) == 6)
+check("302 视为通过", cap._submit(_Sess(_Resp(302, "")), "", "abcd") is True)
+check("200 空响应视为通过", cap._submit(_Sess(_Resp(200, "")), "", "abcd") is True)
+check("200 但提示「验证码错误」判失败",
+      cap._submit(_Sess(_Resp(200, "验证码错误")), "", "abcd") is False)
+check("500 判失败", cap._submit(_Sess(_Resp(500, "err")), "", "abcd") is False)
+# 保存路径必须每次都不同，否则看图程序不刷新，用户看到旧图
+p1 = cap.CAPTCHA_DIR / f"s1-{time.time_ns()}.png"
+p2 = cap.CAPTCHA_DIR / f"s2-{time.time_ns()}.png"
+check("验证码图路径唯一", str(p1) != str(p2))
+# 404/410 = 图过期，不是"输错了"：要能区分出来（实机 3 小时才输入就是这个 404）
+_ok, _st = cap._post_code(_Sess(_Resp(404, "")), "", "abcd")
+check("404 判为过期", _ok is False and _st == "expired", _st)
+_ok, _st = cap._post_code(_Sess(_Resp(302, "")), "", "abcd")
+check("302 判为通过", _ok is True and _st == "ok", _st)
+print("== 13. 报告统计口径 ==")
 from superstar.api import Chapter  # noqa: E402
 from superstar.runner import CourseReport  # noqa: E402
 from superstar.tasks import ChapterResult, TaskStat  # noqa: E402

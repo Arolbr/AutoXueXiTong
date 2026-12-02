@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -171,7 +172,7 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                 ladder = [1.0]
             ladder.append(1.0)
 
-            def _play_once(rate: float):
+            def _play_once(rate: float, start_over: bool = False):
                 return player.play(
                     url,
                     total,
@@ -181,17 +182,22 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                     rate_override=rate,
                     # 同一页面可能挂多个视频，按 objectId 精确定位目标
                     object_id=str(job.object_id or ""),
+                    # 降速重试必须从 0 真播：播放器会用服务端记住的位置续播，
+                    # 不拉回 0 的话「1.0x 重播」几十秒就报完成，服务端什么都没收到。
+                    start_over=start_over,
                 )
 
             last_res = None
             blocked_retried = False
+            stop_reason = ""
             for idx, rate in enumerate(ladder):
                 if idx:
                     # 并发时两路会同时收到服务端限流，加随机错峰
                     backoff = random.uniform(2.0, 5.0) + idx * 2
                     log.warning("服务端没认，%.0f 秒后降到 %sx 重播: %s", backoff, rate, job.title[:28])
                     time.sleep(backoff)
-                res = _play_once(rate)
+                passed_before, played_before = api.video_state(course, chapter, job)
+                res = _play_once(rate, start_over=idx > 0)
                 # 播放页本身也可能落在风控验证页上（requests 预检看不出来），
                 # 先把验证码过了再重播一次，别直接记成「没找到 video」。
                 if not res.ok and not blocked_retried and any(
@@ -201,28 +207,48 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                     log.warning("播放页命中风控，先解验证码再重播: %s", job.title[:24])
                     if _solve_captcha(api, url):
                         time.sleep(2)
-                        res = _play_once(rate)
+                        res = _play_once(rate, start_over=True)
                 last_res = res
-                passed_now = api.check_video_passed(course, chapter, job)
+                passed_now, played_now = api.video_state(course, chapter, job)
                 if not passed_now:
                     # 服务端判定是异步的，刚播完立刻查经常还没落库
                     for wait in (4, 8, 15):
                         log.info("服务端还没确认，等 %d 秒复查: %s", wait, job.title[:24])
                         time.sleep(wait)
-                        if api.check_video_passed(course, chapter, job):
-                            passed_now = True
+                        passed_now, played_now = api.video_state(course, chapter, job)
+                        if passed_now:
                             break
                 if passed_now:
                     res.note = (res.note or "") + "；服务端已确认"
                     st.ok = True
                     st.note = res.note
                     return st
+
+                # 服务端已经记满 100% 却还不认：不是「没播完」，再播也白烧时间，
+                # 而且反复重播最容易触发风控。直接停手，把原因写清楚。
+                dur_ms = int(round((total or 0) * 1000))
+                if dur_ms and played_now >= dur_ms - 2000:
+                    stop_reason = (
+                        f"服务端已记录 {played_now / 1000:.0f}/{total:.0f}s（满进度）却仍未通过，"
+                        "疑似被人脸核验/异常标记卡住，已停止重播"
+                    )
+                    log.warning("视频任务点 %s：%s", job.title[:30], stop_reason)
+                    break
+                # 播了一遍服务端一点新进度都没记 → 会话被判无效，降速重播也没用
+                if played_now <= played_before:
+                    stop_reason = (
+                        f"服务端没有记录到新进度（仍为 {played_now / 1000:.0f}s），"
+                        "播放会话可能被判无效，已停止重播"
+                    )
+                    log.warning("视频任务点 %s：%s", job.title[:30], stop_reason)
+                    break
+
                 if not res.ok and idx == 0:
                     log.warning("首次播放未成功（%s），换低倍速重试", res.note)
                 time.sleep(1.5)
 
             st.ok = False
-            st.note = (last_res.note if last_res else "") + "；所有倍速都未获服务端确认"
+            st.note = (last_res.note if last_res else "") + "；" + (stop_reason or "所有倍速都未获服务端确认")
             log.warning("视频任务点 %s 未通过：%s", job.title[:30], st.note)
             return st
         except Exception as exc:  # noqa: BLE001
@@ -272,7 +298,8 @@ def read_document(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapte
     if cfg.video.engine == "browser":
         try:
             player = get_player(cfg, api)
-            res = player.read_document(api.study_url(course, chapter), wait, job.title)
+            res = player.read_document(api.study_url(course, chapter), wait, job.title,
+                                       card_name=job.title, object_id=str(job.object_id or ""))
             st.ok = res.ok
             st.note = res.note
             return st
@@ -417,19 +444,56 @@ def run_chapter(api: ChaoxingAPI, ai: AIAnswerer, cfg: Config, course: Course, c
         res.stats.append(st)
         api.s.human_sleep()
 
+    def _read_remaining() -> int | None:
+        """读服务端「本章还剩几个任务点」。None = 查不到。"""
+        try:
+            page = api.s.get(api.study_url(course, chapter), referer=api.study_url(course, chapter))
+            chapters = api._parse_chapters(page.text or "") if page.text else []
+            for c in chapters:
+                if str(c.knowledge_id) == str(chapter.knowledge_id):
+                    chapter.job_count = c.job_count
+                    chapter.finished = c.finished
+                    return c.job_count
+        except Exception as exc:  # noqa: BLE001
+            log.debug("复查章节任务点失败: %s", exc)
+        return None
+
     # 章节是否真的完成，以服务端「剩余任务点数量」为准（isPassed 只看视频）
-    remaining: int | None = None
-    try:
-        page = api.s.get(api.study_url(course, chapter), referer=api.study_url(course, chapter))
-        chapters = api._parse_chapters(page.text or "") if page.text else []
-        for c in chapters:
-            if str(c.knowledge_id) == str(chapter.knowledge_id):
-                remaining = c.job_count
-                chapter.job_count = c.job_count
-                chapter.finished = c.finished
-                break
-    except Exception as exc:  # noqa: BLE001
-        log.debug("复查章节任务点失败: %s", exc)
+    remaining = _read_remaining()
+
+    # 章节测验常常挂在「第二页卡片」里，mArg 只给当前页的附件，看不到它。
+    # 只有确实还剩任务点时才翻页找测验——否则 146 章每章白等 30 秒。
+    if (remaining is None or remaining > 0) and cfg.task.do_quiz and cfg.quiz.engine == "browser":
+        quiz_url = ""
+        try:
+            player = get_player(cfg, api)
+            quiz_url = player.find_quiz_url(api.study_url(course, chapter))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("探测章节测验失败: %s", exc)
+        if quiz_url:
+            m = re.search(r"workId=(\d+)", quiz_url)
+            wid = m.group(1) if m else ""
+            done_titles = [s.title for s in res.stats if s.kind == "quiz"]
+            if wid and not any(wid in t for t in done_titles):
+                from .quiz import run_quiz_browser
+
+                log.info("发现章节测验 workId=%s，开始作答", wid)
+                try:
+                    qres = run_quiz_browser(player, api, ai, cfg, course, chapter, wid,
+                                            title=f"章节测验 {wid}", quiz_url=quiz_url)
+                    st = TaskStat(
+                        kind="quiz", title=f"章节测验 {wid}",
+                        ok=qres.accepted > 0 and qres.submitted,
+                        skipped=qres.accepted == 0 or qres.already,
+                        note=qres.message, submitted=qres.submitted,
+                        saved=qres.saved, blocked=qres.blocked, score=qres.score,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("章节测验执行失败: %s", exc)
+                    st = TaskStat(kind="quiz", title=f"章节测验 {wid}", note=f"异常: {exc}")
+                res.stats.append(st)
+                api.s.human_sleep()
+                remaining = _read_remaining()
 
     if remaining is not None:
         res.note = f"服务端剩余任务点 {remaining}"

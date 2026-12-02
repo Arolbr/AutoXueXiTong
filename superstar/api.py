@@ -503,6 +503,23 @@ class ChaoxingAPI:
         except ValueError:
             return {}
 
+    def video_state(self, course: Course, chapter: Chapter, job: Job) -> tuple[bool, int]:
+        """服务端对这条视频的记录：(isPassed, playTime 毫秒)。
+
+        playTime 是服务端记下的「最后播放位置」，用它区分两种失败：
+          - playTime 没到结尾 → 没播完，值得重播；
+          - playTime 已经等于时长却还不认 → 服务端在别处卡着（人脸核验/异常标记），
+            再播一遍也是白烧时间，还会更容易触发风控。
+        """
+        data = self.load_marg(course, chapter)
+        for a in data.get("attachments") or []:
+            if str(a.get("jobid")) == str(job.job_id) or str(a.get("objectId")) == str(job.object_id):
+                try:
+                    return bool(a.get("isPassed")), int(a.get("playTime") or 0)
+                except (TypeError, ValueError):
+                    return bool(a.get("isPassed")), 0
+        return False, 0
+
     def check_video_passed(self, course: Course, chapter: Chapter, job: Job) -> bool | None:
         """服务端到底认不认这个视频任务点。None = 查不到。"""
         data = self.load_marg(course, chapter)

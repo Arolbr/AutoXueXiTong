@@ -4,6 +4,14 @@
   1. 抓图 -> ddddocr 识别 -> 提交，最多自动重试 MAX_AUTO 次（每次都是新图）
   2. 全部失败 -> 把图存盘并打开，控制台提示用户手动输入
   3. 用户输入后再提交；仍失败则再给一次机会，最后才放弃
+
+手动输入这一段历史上踩过三个坑（都已修）：
+  * 图片永远写到同一个 captcha_manual.png：Windows 看图程序不会刷新，
+    用户看到的是上一张图，照着输必然错 -> 现在每次用带毫秒的唯一文件名；
+  * 只看 HTTP 状态码判断成功：服务端「验证码错误」也是 200，
+    于是日志说「验证码通过」，紧接着接口仍被拦 -> 现在会读响应体里的失败字样；
+  * 抓不到新图就回退到旧图：服务端已经换了图，用户照着旧图输 -> 现在只重试抓图，
+    不再拿旧图凑数。
 """
 from __future__ import annotations
 
@@ -19,11 +27,22 @@ from .logger import get
 log = get("captcha")
 
 BASE = "https://mooc1.chaoxing.com"
+ROOT = Path(__file__).resolve().parents[1]
+CAPTCHA_DIR = ROOT / "data" / "captcha"
+
 MAX_AUTO = 8          # 自动重试上限（用户要求 5~8 次）
-MAX_MANUAL = 2        # 人工输入机会
+MAX_MANUAL = 2        # 手动输错几次就放弃（输错才算，超时/过期不算）
+MANUAL_TIMEOUT = 180.0  # 手动输入等待秒数；超时就换一张新图，避免拿过期图去提交
+MAX_PROMPTS = 5       # 手动阶段最多换几张图
+MIN_CODE, MAX_CODE = 3, 6   # 手动输入接受的字符数（图上是 4 位，放宽一点防手误）
 
 _ocr: Any = None
-_last_img: bytes = b""
+
+# 服务端「验证码错误」页面的特征词：命中就说明这次没过，别看状态码
+# 只认明确的失败特征。不要放 "error"/"fail" 这种泛词：
+# 成功页里出现一个 error 字样就会被误判成失败，白白多走一轮人工输入。
+_FAIL_HINTS = ("验证码错误", "验证码不正确", "验证码有误", "已失效", "已过期",
+               "\"status\":false", "\"success\":false")
 
 
 def _engine():
@@ -36,8 +55,13 @@ def _engine():
     return _ocr
 
 
+def _normalize_code(raw: str, limit: int = MAX_CODE) -> str:
+    """只留字母数字，并限制长度。用户可能带着空格/标点粘贴进来。"""
+    return re.sub(r"[^0-9a-zA-Z]", "", raw or "")[:limit]
+
+
 def recognize(img_bytes: bytes, tries: int = 2) -> str:
-    """识别 4 位验证码，失败返回空串。"""
+    """识别验证码，失败返回空串。"""
     eng = _engine()
     for i in range(tries):
         try:
@@ -45,48 +69,86 @@ def recognize(img_bytes: bytes, tries: int = 2) -> str:
         except Exception as exc:  # noqa: BLE001
             log.debug("ddddocr 异常: %s", exc)
             txt = ""
-        clean = re.sub(r"[^0-9a-zA-Z]", "", txt)
+        clean = _normalize_code(txt)
         if len(clean) >= 4:
-            return clean[:4].strip()
+            return clean
         log.debug("第 %d 次识别不足 4 位: %r", i + 1, txt)
     return ""
 
 
-def _fetch_image(session: Any, referer: str) -> bytes:
-    global _last_img
-    try:
-        ir = session.get(f"{BASE}/processVerifyPng.ac?t={int(time.time() * 1000)}",
-                         referer=referer or BASE)
-    except Exception as exc:  # noqa: BLE001
-        log.debug("取验证码图失败: %s", exc)
-        return b""
-    if ir.status_code != 200 or len(ir.content) < 200:
-        log.debug("验证码图异常: %s %s bytes", ir.status_code, len(ir.content))
-        return b""
-    _last_img = ir.content
-    return ir.content
+def _fetch_image(session: Any, referer: str, tries: int = 3) -> bytes:
+    """抓一张新的验证码图。抓不到就重试，绝不返回旧图。"""
+    for i in range(tries):
+        try:
+            ir = session.get(f"{BASE}/processVerifyPng.ac?t={int(time.time() * 1000)}",
+                             referer=referer or BASE)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("取验证码图失败(%d/%d): %s", i + 1, tries, exc)
+            time.sleep(0.6)
+            continue
+        if ir.status_code == 200 and len(ir.content or b"") >= 200:
+            return ir.content
+        log.debug("验证码图异常(%d/%d): %s %s bytes",
+                  i + 1, tries, ir.status_code, len(ir.content or b""))
+        time.sleep(0.6)
+    return b""
 
 
-def _submit(session: Any, referer: str, code: str) -> bool:
+def _post_code(session: Any, referer: str, code: str) -> tuple[bool, str]:
+    """提交验证码，返回 (是否通过, 状态)。
+
+    状态：
+      ok        服务端接受
+      rejected  码不对（200/302 里带「验证码错误」这类字样）
+      expired   404/410 —— 这张图/这个会话已经失效（比如隔了几小时才输入）
+      error     其它网络或服务端异常
+
+    为什么区分 expired：自动阶段同一个接口是 302 通过，手动阶段却返回 404，
+    实机日志里就是这么出现的——提示挂了三小时，验证码上下文早没了。
+    这种情况再重试同一个码毫无意义，必须换新图。
+    """
     try:
         vr = session.post(f"{BASE}/html/processVerify.ac",
                           data={"app": "0", "ucode": code},
                           referer=referer or BASE, allow_redirects=False)
     except Exception as exc:  # noqa: BLE001
         log.debug("提交验证码失败: %s", exc)
-        return False
-    log.info("验证码 %s 提交 -> %s", code, vr.status_code)
-    return vr.status_code in (200, 302)
+        return False, "error"
+    body = (vr.text or "")[:500]
+    status = vr.status_code
+    if status in (404, 410):
+        log.warning("验证码 %s 提交 -> %s（这张图/会话已过期）", code, status)
+        return False, "expired"
+    if status in (200, 302, 303):
+        low = body.lower()
+        if any(k in body or k in low for k in _FAIL_HINTS):
+            log.warning("验证码 %s 被服务端拒绝: %s", code, body.strip()[:120] or "(空响应)")
+            return False, "rejected"
+        log.info("验证码 %s 提交 -> %s", code, status)
+        return True, "ok"
+    log.warning("验证码 %s 提交返回 %s: %s", code, status, body.strip()[:120])
+    return False, "error"
+
+
+def _submit(session: Any, referer: str, code: str) -> bool:
+    """兼容旧签名：只要是否通过。"""
+    ok, _status = _post_code(session, referer, code)
+    return ok
 
 
 def _save_and_open(img: bytes) -> Path:
-    """把验证码存盘，并尝试用系统看图程序打开。"""
-    out_dir = Path("data")
+    """把验证码存盘并用系统看图程序打开。
+
+    文件名带毫秒：同一个路径反复覆盖时，看图程序（尤其 Windows 照片/画图）
+    经常不刷新，用户看到的是上一张，照着输必然错——这是「手动输入总是被拒」的主因。
+    """
+    out_dir = CAPTCHA_DIR
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except Exception:  # noqa: BLE001
         out_dir = Path.cwd()
-    p = out_dir / "captcha_manual.png"
+    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
+    p = out_dir / f"manual-{stamp}.png"
     try:
         p.write_bytes(img)
     except Exception as exc:  # noqa: BLE001
@@ -104,29 +166,76 @@ def _save_and_open(img: bytes) -> Path:
     return p
 
 
-def _prompt_manual(p: Path) -> str:
-    """控制台让用户手动输入验证码。"""
+def _input_with_timeout(prompt: str, timeout: float) -> tuple[str, bool]:
+    """带超时的 input()。返回 (输入内容, 是否超时)。
+
+    为什么要这个：实机日志里提示在 13:49 挂起，用户 16:46 才回来输入，
+    验证码会话早失效，提交直接 404。挂一个普通 input() 就等于让会话过期。
+    Windows 用 msvcrt 轮询，其它平台用 select。
+    """
+    print(prompt, end="", flush=True)
+    if sys.platform.startswith("win"):
+        try:
+            import msvcrt
+        except Exception:  # noqa: BLE001
+            return (input() or ""), False
+        buf = ""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in ("\r", "\n"):
+                    print()
+                    return buf, False
+                if ch in ("\x08", "\x7f"):
+                    if buf:
+                        buf = buf[:-1]
+                        print("\b \b", end="", flush=True)
+                    continue
+                if ch == "\x03":
+                    raise KeyboardInterrupt
+                if ch.isprintable():
+                    buf += ch
+                    print(ch, end="", flush=True)
+            time.sleep(0.05)
+        print()
+        return buf, True
+
+    try:
+        import select
+
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        if not ready:
+            return "", True
+        return (sys.stdin.readline() or "").rstrip("\r\n"), False
+    except Exception:  # noqa: BLE001
+        return (input() or ""), False
+
+
+def _prompt_manual(p: Path, attempt: int = 1, timeout: float = MANUAL_TIMEOUT) -> tuple[str, bool]:
+    """控制台让用户手动输入验证码，返回 (输入, 是否超时)。"""
     print()
     print("=" * 72)
-    print("触发学习通风控需要进行验证码输入验证确认，程序已自动尝试多次输入验证码均不正确，"
-          "现在请您自行手动输入：")
-    print(f"验证码图片: {p}")
-    print("=" * 72)
+    print("学习通风控要求输入验证码。程序已自动识别多次都不对，现在需要你手动输入。")
+    print(f"验证码图片（第 {attempt} 张，每次都会刷新成新图）: {p}")
+    print(f"提示：图上是 4 位字母数字；{timeout:.0f} 秒内不输入会自动换一张，"
+          "因为验证码会过期，拿旧图去提交一定失败。")
+    print("=" * 72, flush=True)
     try:
-        return (input("请输入 4 位验证码（回车跳过）: ") or "").strip()
+        return _input_with_timeout(f"请输入验证码（第 {attempt} 张，超时自动换图）: ", timeout)
     except (EOFError, KeyboardInterrupt):
-        return ""
+        return "", False
 
 
 def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
           allow_manual: bool = True) -> bool:
     """抓图 -> 识别 -> 提交。自动重试 max_auto 次，全失败转人工。
 
-    返回 True 表示验证码已成功提交（调用方仍需复查接口是否真的放行）。
+    返回 True 表示服务端接受了这次验证码（调用方仍需复查接口是否真的放行）。
     """
     # ---------- 阶段一：自动识别重试 ----------
     for rnd in range(1, max_auto + 1):
-        img = _fetch_image(session, referer)
+        img = _fetch_image(session, referer, tries=1)
         if not img:
             time.sleep(1.5)
             continue
@@ -145,28 +254,56 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
         log.error("自动识别 %d 次均失败，已放弃", max_auto)
         return False
 
+    # 非交互环境（IDE / 计划任务 / 管道）里 input() 会立刻 EOF，
+    # 与其静默失败，不如把原因说清楚。
+    try:
+        interactive = bool(sys.stdin) and sys.stdin.isatty()
+    except Exception:  # noqa: BLE001
+        interactive = False
+    if not interactive:
+        log.error("当前不是交互式终端，无法手动输入验证码；请在命令行窗口里直接运行 run.bat")
+        return False
+
     # ---------- 阶段二：人工兜底 ----------
-    for attempt in range(1, MAX_MANUAL + 1):
+    # 输错才算一次；「超时没输入」「图过期(404)」都不计入错误次数，只换新图。
+    wrong = 0
+    prompts = 0
+    timeouts = 0
+    while wrong < MAX_MANUAL and prompts < MAX_PROMPTS:
+        prompts += 1
         img = _fetch_image(session, referer)
         if not img:
-            img = _last_img
-        if not img:
-            log.error("拿不到验证码图片，无法人工输入")
-            return False
-        p = _save_and_open(img)
-        code = _prompt_manual(p)
-        if not code:
-            log.warning("未输入验证码，跳过本次")
-            return False
-        clean = re.sub(r"[^0-9a-zA-Z]", "", code)
-        if len(clean) != 4:
-            log.warning("输入的不是 4 位字母数字：%r", code)
+            log.warning("第 %d 张验证码图没抓到，稍后重试", prompts)
+            time.sleep(1.5)
             continue
-        if _submit(session, referer, clean):
+        p = _save_and_open(img)
+        code, timed_out = _prompt_manual(p, prompts, MANUAL_TIMEOUT)
+        if timed_out and not code:
+            timeouts += 1
+            if timeouts >= 2:
+                # 人不在电脑前，换图也是白换：直接停，别让会话在后台空转
+                log.error("连续 %.0f 秒没有输入验证码，已停止（人在电脑前时重跑即可）", MANUAL_TIMEOUT)
+                return False
+            log.warning("等了 %.0f 秒没输入，换一张新图（旧图已经过期了）", MANUAL_TIMEOUT)
+            continue
+        timeouts = 0
+        if not code:
+            log.warning("没有输入，换一张新图")
+            continue
+        clean = _normalize_code(code)
+        if not (MIN_CODE <= len(clean) <= MAX_CODE):
+            log.warning("输入的不是 %d~%d 位字母数字：%r", MIN_CODE, MAX_CODE, code)
+            continue
+        ok, status = _post_code(session, referer, clean)
+        if ok:
             log.info("手动验证码通过")
             return True
-        log.warning("手动验证码 %s 被拒（第 %d/%d 次）", clean, attempt, MAX_MANUAL)
+        if status == "expired":
+            log.warning("这张验证码已过期（服务端 404），换新图重来（不计入错误次数）")
+            continue
+        wrong += 1
+        log.warning("手动验证码 %s 被拒（错误 %d/%d）", clean, wrong, MAX_MANUAL)
         time.sleep(1.0)
 
-    log.error("人工输入也未通过，放弃本次验证")
+    log.error("人工输入也未通过，放弃本次验证（可刷新页面后重试）")
     return False

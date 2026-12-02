@@ -38,6 +38,7 @@ log = get("browser")
 JS_WALK = """(()=>{
   const REAL=__RATE__;
   const TARGET=__TARGET__;       // 目标 objectId，空串表示第一个可见 video
+  const SEEK0=__SEEK0__;         // true = 从 0 重播（倍速降级重试时必须真播一遍）
   const DES=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'playbackRate');
   const out=[];
   function matches(v){
@@ -96,6 +97,22 @@ JS_WALK = """(()=>{
             v.muted=true; v.volume=0;
             hook(v); track(v);
             if(v.paused){ const p=v.play(); if(p&&p.catch) p.catch(()=>{}); }
+            // 重播：播放器会用服务端记住的进度恢复位置，
+            // 不拉回 0 的话「降速重播」几十秒就报完成，服务端根本没收看到新进度。
+            // 注意两点：
+            //   1) 不要调 v.load()：load 之后播放器会再恢复一次进度，等于白拉；
+            //   2) 拉回成功（看到 currentTime 落到 0~5s）就收手，
+            //      否则正常播放跑过 30s 又会被反复拉回开头。
+            if(SEEK0 && !v.__seekDone){
+              if(!v.__seekTries) v.__seekTries=0;
+              if(v.currentTime > 30 && v.__seekTries < 10){
+                try{ v.currentTime=0; }catch(e){}
+                v.__seekTries++;
+                try{ const p=v.play(); if(p&&p.catch) p.catch(()=>{}); }catch(e){}
+              }else if(v.currentTime <= 5){
+                v.__seekDone=true;
+              }
+            }
           }
         }catch(e){}
         if(isTarget){
@@ -269,8 +286,8 @@ function headerJunk(s){
 function _letterOf(bg){
   // 选择题：<span class="num_option" data="A">A</span>
   // 判断题：<span class="num_option" data="true">A</span> —— data 是布尔值，
-  //        真正能当字母用的只有 span 自己的文本。旧实现直接读 data，
-  //        把 true 当成字母 "T"，后面 _textOf 就剥不掉前缀，判断题全灭。
+  //        真正能当字母用的只有 span 自己的文本。
+  // 章节测验：<label><input type="radio" value="A">A</label>
   const pick=s=>{
     const t=String((s&&s.innerText)||'').replace(/\s+/g,'').toUpperCase();
     return /^[A-Z]$/.test(t) ? t : '';
@@ -279,6 +296,13 @@ function _letterOf(bg){
     const sp=bg.querySelector('span.num_option');
     const l=pick(sp);
     if(l) return l;
+  }catch(e){}
+  try{
+    const inp=bg.querySelector('input[value]');
+    if(inp){
+      const v=String(inp.value||'').replace(/\s/g,'').toUpperCase();
+      if(/^[A-Z]$/.test(v)) return v;
+    }
   }catch(e){}
   try{
     const sp=bg.querySelector('span[data]');
@@ -299,6 +323,14 @@ function _letterOf(bg){
   return '';
 }
 function _textOf(bg){
+  // 章节测验：选项正文在 <a class="fl after"> 里，label 里只有字母
+  try{
+    const a=bg.querySelector('a.after, a.fl.after');
+    if(a){
+      const t=(a.innerText||'').replace(/\s+/g,' ').trim();
+      if(t) return t.slice(0,200);
+    }
+  }catch(e){}
   let t=(bg.innerText||'').replace(/\s+/g,' ').trim();
   const l=_letterOf(bg);
   // 前缀可能是 "A"、"A."、"A "、"A、" 各种写法，统一剥掉
@@ -310,7 +342,9 @@ function _textOf(bg){
 }
 function optPairs(el){
   const out=[], seen=Object.create(null);
-  const boxes=el.querySelectorAll('.answerBg, .answerBg2, .mark_letter li, .optionLi li');
+  // .answerBg = 作业页；ul.Zy_ulTop li = 章节测验
+  const boxes=el.querySelectorAll(
+    '.answerBg, .answerBg2, .mark_letter li, .optionLi li, ul.Zy_ulTop li, ul.Zy_ulBottom li');
   for(let i=0;i<boxes.length;i++){
     const bg=boxes[i];
     let k=_letterOf(bg);
@@ -433,7 +467,7 @@ JS_FILL = (
 
   function boxesOf(q){
     let b=Array.from(q.querySelectorAll('.answerBg, .answerBg2'));
-    if(!b.length) b=Array.from(q.querySelectorAll('.mark_letter li, .optionLi li'));
+    if(!b.length) b=Array.from(q.querySelectorAll('.mark_letter li, .optionLi li, ul.Zy_ulTop li, ul.Zy_ulBottom li'));
     return b;
   }
 
@@ -458,7 +492,11 @@ JS_FILL = (
         if(letters.length>0) hit = !!L && letters.indexOf(L)>=0;
         else if(wantJudge) hit = judgeValue(T)===wantJudge;
         else if(match) hit = T.replace(/\s+/g,'').indexOf(match.replace(/\s+/g,''))>=0;
-        if(hit){ try{ bg.click(); n++; }catch(e){} }
+        if(hit){
+          try{ bg.click(); }catch(e){}
+          try{ const inp=bg.querySelector('input'); if(inp){ inp.click(); inp.checked=true; } }catch(e){}
+          n++;
+        }
       });
       return n;
     }
@@ -494,22 +532,22 @@ JS_FILL = (
       try{ clicked+=clickOnce(); }catch(e){}
     }
 
-    // 还不行就直接写 input 兜底（提交读的就是这个值）
+    // 章节测验没有隐藏 input#answer{qid}，答案就在 radio 上，
+    // 这种情况以「点中了」为准，别去回读一个不存在的 input 然后判失败。
+    const hasInp=!!document.getElementById('answer'+qid);
     let forced=false;
-    if(!same()){
-      const el=document.getElementById('answer'+qid);
-      if(el){
-        try{
-          el.value=want;
-          el.setAttribute('value',want);
-          el.dispatchEvent(new Event('input',{bubbles:true}));
-          el.dispatchEvent(new Event('change',{bubbles:true}));
-          forced=true;
-        }catch(e){}
-      }
+    if(hasInp && !same()){
+      try{
+        const el=document.getElementById('answer'+qid);
+        el.value=want;
+        el.setAttribute('value',want);
+        el.dispatchEvent(new Event('input',{bubbles:true}));
+        el.dispatchEvent(new Event('change',{bubbles:true}));
+        forced=true;
+      }catch(e){}
     }
 
-    const ok = want ? same() : (clicked>0);
+    const ok = want ? (same() || (!hasInp && clicked>0)) : (clicked>0);
     if(ok) filled++;
     const el2=document.getElementById('answer'+qid);
     details.push({qid:qid, ok:ok, clicked:clicked, forced:forced,
@@ -895,6 +933,7 @@ class VideoPlayer:
         show_progress: bool = True,
         rate_override: float | None = None,
         object_id: str = "",
+        start_over: bool = False,
     ) -> PlayResult:
         res = PlayResult(total=float(duration or 0))
         rate = max(1.0, min(64.0, float(rate_override or self.vcfg.playback_rate)))
@@ -902,6 +941,9 @@ class VideoPlayer:
 
         log.info("浏览器播放: %s  (时长 %ds, %sx)%s", title[:40], duration, rate, f" [标签 {tab}]" if tab else "")
         self._navigate(study_url)
+        time.sleep(6)
+        self.inline_captcha()
+        self.dismiss_overlays()
 
         # 1) 等待 video 出现（1.5 秒一轮，readyState>=2 才算能播）
         #    并发时页面加载更慢，加载窗口相应放宽
@@ -911,7 +953,7 @@ class VideoPlayer:
         while time.time() - t0 < load_to:
             bar.update(f"  {'░' * 28}   0.0%  加载中…  {title[:28]}")
             time.sleep(1.5)
-            state = self._read(play=True, rate=rate, target=object_id)
+            state = self._read(play=True, rate=rate, target=object_id, seek0=start_over)
             vids = self._parse(state)
             if vids and (
                 max(v.get("ready", 0) for v in vids) >= 2
@@ -946,7 +988,7 @@ class VideoPlayer:
             if time.time() - last_progress > idle_limit:
                 res.note = f"连续 {idle_limit:.0f}s 没有任何进度，放弃（[video] idle_timeout）"
                 break
-            state = self._read(play=True, rate=current_rate, target=object_id)
+            state = self._read(play=True, rate=current_rate, target=object_id, seek0=start_over)
             vids = self._parse(state)
             if not vids:
                 stalled += 1
@@ -960,7 +1002,7 @@ class VideoPlayer:
                     # 重新给它一个加载窗口
                     for _ in range(8):
                         time.sleep(2)
-                        if self._parse(self._read(play=True, rate=current_rate)):
+                        if self._parse(self._read(play=True, rate=current_rate, target=object_id, seek0=start_over)):
                             stalled = 0
                             break
                     if stalled and self.page_blocked():
@@ -984,6 +1026,11 @@ class VideoPlayer:
             if ended or (dur > 0 and mx >= max(1.0, dur - 3)):
                 res.ok = True
                 res.note = f"播放完成 {mx:.0f}/{dur:.0f}s @{current_rate}x"
+                # 关键：不要立刻 pause。页面每 ~40s 上报一次，结束时还会补发一条
+                # playingTime=duration 的收尾上报；一 pause 就把这条掐掉了，
+                # 服务端只停留在上一个 40s 节点 → isPassed 永远是 false。
+                time.sleep(8)
+                log.debug("等待页面收尾上报完成")
                 break
 
             if mx <= last_t + 0.2:
@@ -1028,14 +1075,202 @@ class VideoPlayer:
         self._eval("(()=>{function w(d){try{d.querySelectorAll('video').forEach(v=>{try{v.pause()}catch(e){}});d.querySelectorAll('iframe').forEach(f=>{try{f.contentDocument&&w(f.contentDocument)}catch(e){}})}catch(e){}}w(document);return 1})()", 3)
         return res
 
-    def _read(self, play: bool, rate: float, target: str = "") -> str:
+    def _read(self, play: bool, rate: float, target: str = "", seek0: bool = False) -> str:
         expr = (JS_WALK if play else JS_STATE).replace("__RATE__", str(rate))
         if "__TARGET__" in expr:
             expr = expr.replace("__TARGET__", json.dumps(target or ""))
+        if "__SEEK0__" in expr:
+            expr = expr.replace("__SEEK0__", "true" if seek0 else "false")
         return self._eval(expr, budget=8)
 
     # ------------------------------------------------------------------ 文档 ----
-    def read_document(self, study_url: str, seconds: int = 60, title: str = "") -> PlayResult:
+    def inline_captcha(self) -> bool:
+        """处理章节页里的「请输入验证码」弹窗（.zc_table）。
+
+        这个弹窗不点掉，卡片 iframe 就不会加载：找 video、点课件、滚动全在空页面上做，
+        表现就是「视频没找到 / 文档读了但不计数 / 任务点一直剩 1 个」。
+        流程：截验证码图 -> 本地 OCR -> 写入输入框 -> 点确定 -> 复查弹窗是否消失。
+        """
+        present = self._eval(
+            "(()=>{const t=document.querySelector('.zc_table');"
+            "return (t && t.offsetParent!==null) ? '1' : '';})()", 6)
+        if str(present).strip() != "1":
+            return False
+
+        rect_raw = self._eval(
+            "(()=>{const t=document.querySelector('.zc_table'); if(!t) return '';"
+            "const img=t.querySelector('img'); if(!img) return '';"
+            "const r=img.getBoundingClientRect();"
+            "return JSON.stringify({x:Math.round(r.left+(window.scrollX||0)),"
+            "y:Math.round(r.top+(window.scrollY||0)),"
+            "w:Math.round(r.width),h:Math.round(r.height)});})()", 8)
+        try:
+            rect = json.loads(rect_raw) if rect_raw else {}
+        except ValueError:
+            rect = {}
+        w, h = int(rect.get("w", 0)), int(rect.get("h", 0))
+        if w < 20 or h < 10:
+            log.warning("页面验证码弹窗找不到图片，跳过")
+            return False
+
+        shot = self._call("Page.captureScreenshot", {"format": "png", "clip": {
+            "x": max(0, int(rect.get("x", 0))), "y": max(0, int(rect.get("y", 0))),
+            "width": min(600, w), "height": min(300, h), "scale": 1}}, 20)
+        b64 = str(shot.get("result", {}).get("data", ""))
+        if not b64:
+            return False
+        try:
+            from .ocr import get_ocr
+
+            code = (get_ocr(True).recognize(b64) or "").strip()
+            code = "".join(ch for ch in code if ch.isalnum())[:6]
+        except Exception as exc:  # noqa: BLE001
+            log.debug("验证码 OCR 失败: %s", exc)
+            return False
+        if len(code) < 3:
+            log.warning("页面验证码识别失败（%r），跳过", code)
+            return False
+
+        js = r"""(()=>{
+          const t=document.querySelector('.zc_table');
+          if(!t) return 0;
+          const inp=t.querySelector('input');
+          const btn=[...t.querySelectorAll('a,button,input[type=button],span')]
+            .find(b=>/^(确定|确认|提交)$/.test((b.innerText||b.value||'').trim()));
+          if(!inp || !btn) return 0;
+          inp.value=__CODE__;
+          inp.setAttribute('value', __CODE__);
+          try{ inp.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
+          try{ inp.dispatchEvent(new Event('change',{bubbles:true})); }catch(e){}
+          btn.click();
+          return 1;
+        })()""".replace("__CODE__", json.dumps(code))
+        if str(self._eval(js, 10)).strip() != "1":
+            log.warning("页面验证码弹窗结构不认识，填不进去")
+            return False
+
+        time.sleep(3)
+        gone = self._eval(
+            "(()=>{const t=document.querySelector('.zc_table');"
+            "return (t && t.offsetParent!==null) ? '' : '1';})()", 8)
+        if str(gone).strip() == "1":
+            log.info("页面验证码已通过")
+            return True
+        log.warning("页面验证码 %s 未被接受", code)
+        return False
+
+    def find_quiz_url(self, study_url: str, max_tabs: int = 6) -> str:
+        """在章节页里翻卡片页（c1/c2/…），找出章节测验的 doHomeWorkNew 地址。
+
+        为什么要翻页：一个知识点的卡片分好几页，视频在第一页，
+        章节测验常常在第二页，而 `knowledge/cards` 的 mArg 里只给当前页的附件，
+        所以光看接口永远发现不了它。
+        """
+        try:
+            self._navigate(study_url)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("打开章节页失败: %s", exc)
+            return ""
+        time.sleep(12)
+        self.inline_captcha()
+        self.dismiss_overlays()
+
+        url = self.chapter_quiz_url()
+        if url:
+            return url
+        for idx in range(1, max_tabs + 1):
+            clicked = self._eval(
+                "(()=>{const e=document.querySelector('.c%d');"
+                "if(!e) return '0'; try{ e.click(); return '1'; }catch(x){ return '0'; }})()" % idx,
+                8,
+            )
+            if str(clicked).strip() != "1":
+                continue
+            time.sleep(4)
+            self.dismiss_overlays()
+            url = self.chapter_quiz_url()
+            if url:
+                log.info("第 %d 页发现章节测验", idx)
+                return url
+        return ""
+
+    def dismiss_overlays(self) -> int:
+        """点掉「继续学习 / 去学习 / 我知道了」这类挡在前面的弹窗。
+
+        学习通经常在进入章节时弹一个「继续学习」框，不点它卡片 iframe 不会加载，
+        后面的找 video / 点课件 / 滚动就全在空页面上做，任务点自然永远不算完成。
+        """
+        js = r"""(()=>{
+          const want=['继续学习','去学习','我知道了','知道了','确定','开始学习'];
+          let n=0;
+          const nodes=[...document.querySelectorAll('a,button,input[type=button],div,span')];
+          for(const e of nodes){
+            if(n>=3) break;
+            try{
+              const t=(e.innerText||e.value||'').replace(/\s+/g,'').trim();
+              if(!t || t.length>6) continue;
+              if(want.indexOf(t)<0) continue;
+              if(e.offsetParent===null && e.tagName!=='INPUT') continue;
+              e.click(); n++;
+            }catch(x){}
+          }
+          return n;
+        })()"""
+        try:
+            n = int(str(self._eval(js, 8)).strip() or 0)
+        except ValueError:
+            n = 0
+        if n:
+            log.info("关闭挡路弹窗: %d 个", n)
+        return n
+
+    def open_card(self, keyword: str, object_id: str = "") -> int:
+        """点开指定的课件卡片（图片课件 / PPT / PDF）。
+
+        为什么需要：一个章节里可能挂好几张图片课件，read_document 只是打开章节页
+        再滚动，滚的永远是「当前显示的那一张」。不按名字点开，其它几张永远不算完成。
+        """
+        kw = (keyword or "").strip()
+        oid = (object_id or "").strip()
+        if not kw and not oid:
+            return 0
+        js = r"""(()=>{
+          const kw=__KW__, oid=__OID__;
+          let clicked=0;
+          function norm(s){ return (s||'').replace(/\s+/g,' ').trim(); }
+          function walk(doc, depth){
+            if(depth>5) return;
+            try{
+              const nodes=[...doc.querySelectorAll('a,li,span,div,dd,p')];
+              // 由内向外找：先命中文本最短的那个（最接近卡片名字的节点）
+              const hits=nodes.filter(e=>{
+                const t=norm(e.innerText);
+                const d=(e.getAttribute('data')||'')+' '+(e.getAttribute('onclick')||'');
+                const byName = kw && t && t.indexOf(kw)>=0 && t.length <= kw.length+18;
+                const byObj = oid && d.indexOf(oid)>=0;
+                return byName || byObj;
+              }).sort((a,b)=>norm(a.innerText).length-norm(b.innerText).length);
+              for(const e of hits){
+                if(clicked>=3) break;
+                try{ e.click(); clicked++; }catch(x){}
+              }
+              doc.querySelectorAll('iframe').forEach(f=>{
+                try{ if(f.contentDocument) walk(f.contentDocument, depth+1); }catch(e){}
+              });
+            }catch(e){}
+          }
+          walk(document,0);
+          return clicked;
+        })()""".replace("__KW__", json.dumps(kw)).replace("__OID__", json.dumps(oid))
+        try:
+            n = int(str(self._eval(js, 10)).strip() or 0)
+        except ValueError:
+            n = 0
+        log.info("点开课件卡片《%s》: %d 次", (kw or oid)[:24], n)
+        return n
+
+    def read_document(self, study_url: str, seconds: int = 60, title: str = "",
+                      card_name: str = "", object_id: str = "") -> PlayResult:
         """打开文档/课件任务点并模拟阅读：切卡片 + 滚到底 + 翻到最后一页。
 
         学习通的课件要「看到底」才算完成，所以这里会一直往下滚直到触底，
@@ -1045,8 +1280,14 @@ class VideoPlayer:
         log.info("浏览器阅读: %s (停留 %ds)", title[:40], seconds)
         self._navigate(study_url)
         time.sleep(10)
-        clicked = self._eval(JS_OPEN_DOC, 6)
-        log.debug("文档卡片点击次数: %s", clicked)
+        self.inline_captcha()
+        self.dismiss_overlays()
+        time.sleep(2)
+        # 先按名字/objectId 精确点开这一张卡片；点不到再退回「点所有像卡片的标签」
+        hit = self.open_card(card_name or title, object_id) if (card_name or object_id or title) else 0
+        if not hit:
+            clicked = self._eval(JS_OPEN_DOC, 6)
+            log.debug("文档卡片点击次数: %s", clicked)
         time.sleep(4)
 
         t0 = time.time()
@@ -1533,7 +1774,9 @@ class VideoPlayer:
                     "y": max(0, int(rect.get("y", 0))),
                     "width": min(2400, w),
                     "height": min(6000, h),
-                    "scale": 1,
+                    # 2 倍分辨率：1 倍时 font-cxsecret 的小字 OCR 会把「午夜」读成「午嶦」，
+                    # 2 倍下噪点消失，题干和选项都能读干净
+                    "scale": 2,
                 },
             },
             25,

@@ -410,7 +410,15 @@ def ocr_questions(questions: list[Question], player: Any, cfg: Config) -> dict[i
         if not text:
             continue
         cleaned = _clean_ocr(text)
-        if len(cleaned) >= max(8, int(len(q.stem) * 0.5)):
+        stem, opts = _split_ocr(cleaned)
+        if len(opts) >= 2 and stem and len(stem) >= 4:
+            # 题干和选项一起用 OCR 的干净文本覆盖（DOM 里是混淆字形）
+            q.stem = stem[:1500]
+            q.options = opts
+            q.raw["ocr"] = True
+            q.raw["ocr_options"] = True
+            log.debug("第 %d 题 OCR 覆盖题干+选项 %d 项: %s", i + 1, len(opts), stem[:40])
+        elif len(cleaned) >= max(8, int(len(q.stem) * 0.5)):
             log.debug("第 %d 题 OCR: %s", i + 1, cleaned[:60])
             q.stem = cleaned[:1500]
             q.raw["ocr"] = True
@@ -427,6 +435,35 @@ _OCR_ANCHOR = re.compile(
 )
 
 
+_OCR_OPT_RE = re.compile(r"([A-E])\s*[O0]?\s*[、.．:：]?\s*(?=[\u4e00-\u9fa5])")
+
+
+def _split_ocr(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """把 OCR 文本切成「题干 + 选项」。
+
+    学习通的 font-cxsecret 只混淆 DOM 文本，屏幕上是正常字形，
+    所以 OCR 出来的选项才是真选项：
+        【单选题】1999年5月7日午夜…大使馆 A 华约 B 北约 C 北美联合组织 D 欧洲共同体
+    不这么做，AI 看到的是「A.嶭约 B.嶮约」，只能瞎猜（实测就把「北约」答成了 A）。
+    """
+    text = text or ""
+    marks = [(m.start(), m.end(), m.group(1)) for m in _OCR_OPT_RE.finditer(text)]
+    if len(marks) < 2:
+        return text.strip(), []
+    opts: list[tuple[str, str]] = []
+    for i, (_s, e0, letter) in enumerate(marks):
+        end = marks[i + 1][0] if i + 1 < len(marks) else len(text)
+        seg = text[e0:end].strip()
+        seg = re.sub(r"[O0\s、.．:：]+$", "", seg).strip()
+        if seg:
+            opts.append((letter, seg[:120]))
+    letters = [k for k, _ in opts]
+    if len(opts) < 2 or len(set(letters)) != len(letters):
+        return text.strip(), []
+    stem = re.sub(r"[O0\s、.．:：]+$", "", text[: marks[0][0]].strip())
+    return stem, opts
+
+
 def _clean_ocr(text: str) -> str:
     """去掉答题框工具栏和卷头带来的噪声，只留题干主体。
 
@@ -439,7 +476,7 @@ def _clean_ocr(text: str) -> str:
     # 答题框区域从「第一空：」「第二空：」开始，后面都是编辑器的图标噪声
     text = re.split(r"第[一二三四五六七八九十]空\s*[：:]", text)[0]
     # 去掉残留的单字碎片（OCR 把图标识别成「国」「回」「力」这类）
-    text = re.sub(r"(?<=[\u4e00-\u9fa5])(国可|国回|力回鸟|回白|国)(?=[\u4e00-\u9fa5])", "", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fa5])(国可|国回|力回鸟|回白)(?=[\u4e00-\u9fa5])", "", text)
     text = re.sub(r"\s+", " ", text).strip()
 
     # 卷头污染：从第一个「题号.(题型)」处切；切不到就整段作废，保留原 DOM 题干
@@ -538,6 +575,22 @@ def run_quiz(
     return res
 
 
+def _as_items(raw: str) -> dict[str, Any]:
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _no_items_message(player: Any, where: str) -> str:
+    if player.page_face_required():
+        return "本课需要先在手机 APP 完成人脸采集，网页端无法继续"
+    if player.page_blocked():
+        return f"{where}被风控拦到验证页，需要先过验证码"
+    return f"{where}里没有找到题目节点"
+
+
 def run_quiz_browser(
     player: Any,
     api: ChaoxingAPI,
@@ -547,11 +600,13 @@ def run_quiz_browser(
     chapter: Chapter,
     work_id: str,
     title: str = "",
+    quiz_url: str = "",
 ) -> QuizResult:
-    """浏览器内完成章节测验：进 frame 取题 -> AI 作答 -> 填 DOM ->（按配置）提交。
+    """浏览器内完成章节测验：取题 -> AI 作答 -> 填 DOM ->（按配置）提交。
 
-    章节测验挂在 study 页的 doHomeWorkNew iframe 里，题目带 font-cxsecret 混淆，
-    所以整条链路都走浏览器；[quiz] auto_submit 决定最后是否点提交。
+    quiz_url 非空 = 直接打开这个测验页（章节测验常常在第二页卡片里，
+    从章节页翻页拿到的就是它），题目就在主文档，不用再找 iframe。
+    题目带 font-cxsecret 混淆，所以整条链路都走浏览器。
     """
     import time as _t
 
@@ -560,50 +615,69 @@ def run_quiz_browser(
     res = QuizResult()
     log.info("处理章节测验《%s》 workid=%s", title or chapter.title, work_id)
 
-    # 1) 进章节页并等测验 frame 就绪
-    try:
-        player._navigate(api.study_url(course, chapter))
-    except Exception as exc:  # noqa: BLE001
-        res.message = f"打开章节失败: {exc}"
-        log.warning(res.message)
-        return res
-    _t.sleep(cfg.video.load_timeout / 3 + 10)
+    ctx: int | None = None
+    data: dict[str, Any] = {}
 
-    ctx = player.find_frame_ctx("doHomeWorkNew", timeout=15)
-    if not ctx:
-        # 有的章节页默认停在别的任务点上，测验 iframe 不会自动加载：
-        # 点一下测验卡片再找一次（找不到就算了，下面还有整页兜底）
-        if player.open_work_card(work_id):
-            _t.sleep(6)
-            ctx = player.find_frame_ctx("doHomeWorkNew", timeout=25)
-    raw = ""
-    if ctx:
-        raw = player.eval_in_ctx(ctx, JS_WORK_PICK, 25)
-    if not raw or '"n":0' in str(raw):
-        # 回退：直接在整页里找题目
+    if quiz_url:
         try:
-            data = player.extract_work(api.study_url(course, chapter))
-            raw = json.dumps(data, ensure_ascii=False)
+            player._navigate(quiz_url)
         except Exception as exc:  # noqa: BLE001
-            log.debug("回退提取失败: %s", exc)
-    try:
-        data = json.loads(raw) if raw else {}
-    except ValueError:
-        data = {}
+            res.message = f"打开测验页失败: {exc}"
+            log.warning(res.message)
+            return res
+        _t.sleep(8)
+        player.inline_captcha()
+        player.dismiss_overlays()
+        _t.sleep(2)
+        data = _as_items(player._eval(JS_WORK_PICK, 25))
+        if not (data.get("items") or []):
+            try:
+                data = player.extract_work(quiz_url)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("直连测验页提取失败: %s", exc)
+    else:
+        try:
+            player._navigate(api.study_url(course, chapter))
+        except Exception as exc:  # noqa: BLE001
+            res.message = f"打开章节失败: {exc}"
+            log.warning(res.message)
+            return res
+        _t.sleep(cfg.video.load_timeout / 3 + 10)
+        player.inline_captcha()
+        player.dismiss_overlays()
+        ctx = player.find_frame_ctx("doHomeWorkNew", timeout=15)
+        if not ctx:
+            # 有的章节页默认停在别的任务点上，测验 iframe 不会自动加载：
+            # 点一下测验卡片再找一次（找不到就算了，下面还有整页兜底）
+            if player.open_work_card(work_id):
+                _t.sleep(6)
+                ctx = player.find_frame_ctx("doHomeWorkNew", timeout=25)
+        raw = player.eval_in_ctx(ctx, JS_WORK_PICK, 25) if ctx else ""
+        data = _as_items(raw)
+        if not (data.get("items") or []):
+            try:
+                data = player.extract_work(api.study_url(course, chapter))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("回退提取失败: %s", exc)
 
     items = data.get("items") or []
     dropped = int(data.get("dropped") or 0)
     if dropped:
         log.warning("有 %d 个题目节点没提到题干（卷头/容器节点），已跳过", dropped)
     if not items:
-        if player.page_face_required():
-            res.message = "本课需要先在手机 APP 完成人脸采集，网页端无法继续"
-        elif player.page_blocked():
-            res.message = "章节页被风控拦到验证页，需要先过验证码"
-        else:
-            res.message = "页面上没有找到题目节点（可能这一节没有测验，或测验卡片没点开）"
+        res.message = _no_items_message(player, "测验页" if quiz_url else "章节页")
         log.warning(res.message)
         return res
+
+    return _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
+                        title, res, items, ctx)
+
+
+def _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
+                 title, res: QuizResult, items: list[dict[str, Any]],
+                 ctx: int | None) -> QuizResult:
+    """题目已抓到，后面全是「作答 -> 填 -> 交」，直连和 iframe 两条路共用。"""
+    import time as _t
 
     # 已提交过的测验打开的是「答案回顾」页：有「我的答案/正确答案」标记，
     # 而且一个可点的选项框都没有。这种页面不能当新题重做——白填一遍还会记成失败。
@@ -658,7 +732,7 @@ def run_quiz_browser(
         f"已提取 {res.total} 题，AI 作答 {res.answered} 题（达标 {res.accepted}）"
     )
 
-    # 2) 填 DOM：选择题点选项，填空/简答写 UEditor
+    # 填 DOM：选择题点选项，填空/简答写 UEditor
     pairs: list[dict[str, Any]] = []
     text_pairs: list[dict[str, Any]] = []
     for a in answers:
@@ -685,7 +759,7 @@ def run_quiz_browser(
     total_filled = filled.get("filled", 0) + filled_text.get("filled", 0)
     res.message += f"，已填选择 {filled.get('filled', 0)} 题、填空/简答 {filled_text.get('filled', 0)} 题"
 
-    # 3) 提交（受 [quiz] auto_submit 控制）
+    # 提交（受 [quiz] auto_submit 控制）
     if cfg.runtime.dry_run:
         res.message += "（演练模式，未提交）"
     elif not cfg.quiz.auto_submit:
@@ -695,7 +769,8 @@ def run_quiz_browser(
     else:
         sub = player.submit_page(confirm=True, ctx=ctx)
         _t.sleep(2)
-        page_now = player.eval_in_ctx(ctx, "(document.body?document.body.innerText:'').replace(/\\s+/g,' ').slice(0,200)", 12) if ctx else player.page_text(200)
+        page_now = (player.eval_in_ctx(ctx, "(document.body?document.body.innerText:'').replace(/\\s+/g,' ').slice(0,200)", 12)
+                    if ctx else player.page_text(200))
         res.submitted = bool(sub.get("confirmed")) or ("提交成功" in str(page_now)) or ("已完成" in str(page_now))
         if cfg.quiz.record_score:
             score = _extract_score({"text": str(page_now)})
@@ -726,5 +801,11 @@ def _extract_score(js: dict[str, Any]) -> str:
     for k in ("score", "totalScore", "grade", "getScore"):
         if k in js and js[k] not in (None, ""):
             return str(js[k])
-    m = re.search(r"(\d+(?:\.\d+)?)\s*分", json.dumps(js, ensure_ascii=False))
+    text = json.dumps(js, ensure_ascii=False)
+    # 交卷页会同时出现「本次成绩：100」和「共1题,50.0分」，优先取前者，
+    # 否则会把每题的分数当成总分。
+    m = re.search(r"(?:本次|本次成绩|成绩|得分)\s*[:：]\s*(\d+(?:\.\d+)?)", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*分", text)
     return m.group(1) if m else ""
