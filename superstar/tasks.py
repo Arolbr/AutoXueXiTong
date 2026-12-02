@@ -7,10 +7,7 @@
 """
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass, field
-from typing import Any
-
+import random
 import threading
 import time
 from dataclasses import dataclass, field
@@ -72,6 +69,11 @@ class TaskStat:
     ok: bool = False
     skipped: bool = False
     note: str = ""
+    # 结构化结果：报告统计只认这几个字段，不再靠 note 里有没有「提交成功」四个字
+    submitted: bool = False
+    saved: bool = False
+    blocked: bool = False
+    score: str = ""
 
 
 @dataclass
@@ -91,6 +93,20 @@ class ChapterResult:
 
 
 # ====================================================================== 视频 ====
+def _solve_captcha(api: ChaoxingAPI, referer: str) -> bool:
+    """过学习通 9010 验证码（ddddocr 自动识别 + 人工兜底）。返回是否已通过。"""
+    try:
+        from .captcha import solve as _solve
+
+        if _solve(api.s, referer):
+            log.info("验证码已通过")
+            return True
+        log.warning("验证码未通过")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("验证码处理异常: %s", exc)
+    return False
+
+
 def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job) -> TaskStat:
     st = TaskStat(kind="video", title=job.title)
 
@@ -126,9 +142,7 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                 loc = pre.headers.get("Location") or ""
                 if pre.status_code in (301, 302) and "antispider" in loc:
                     log.warning("study 页被风控拦截（antispider），先解验证码: %s", job.title[:24])
-                    from .captcha import solve as _solve
-
-                    if not _solve(api.s, url):
+                    if not _solve_captcha(api, url):
                         st.ok = False
                         st.note = "风控验证码未通过，跳过本任务点"
                         return st
@@ -157,16 +171,8 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                 ladder = [1.0]
             ladder.append(1.0)
 
-            last_res = None
-            for idx, rate in enumerate(ladder):
-                if idx:
-                    # 并发时两路会同时收到服务端限流，加随机错峰
-                    import random as _r
-
-                    backoff = _r.uniform(2.0, 5.0) + idx * 2
-                    log.warning("服务端没认，%.0f 秒后降到 %sx 重播: %s", backoff, rate, job.title[:28])
-                    time.sleep(backoff)
-                res = player.play(
+            def _play_once(rate: float):
+                return player.play(
                     url,
                     total,
                     job.title,
@@ -176,6 +182,26 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                     # 同一页面可能挂多个视频，按 objectId 精确定位目标
                     object_id=str(job.object_id or ""),
                 )
+
+            last_res = None
+            blocked_retried = False
+            for idx, rate in enumerate(ladder):
+                if idx:
+                    # 并发时两路会同时收到服务端限流，加随机错峰
+                    backoff = random.uniform(2.0, 5.0) + idx * 2
+                    log.warning("服务端没认，%.0f 秒后降到 %sx 重播: %s", backoff, rate, job.title[:28])
+                    time.sleep(backoff)
+                res = _play_once(rate)
+                # 播放页本身也可能落在风控验证页上（requests 预检看不出来），
+                # 先把验证码过了再重播一次，别直接记成「没找到 video」。
+                if not res.ok and not blocked_retried and any(
+                    k in (res.note or "") for k in ("风控", "验证码")
+                ):
+                    blocked_retried = True
+                    log.warning("播放页命中风控，先解验证码再重播: %s", job.title[:24])
+                    if _solve_captcha(api, url):
+                        time.sleep(2)
+                        res = _play_once(rate)
                 last_res = res
                 passed_now = api.check_video_passed(course, chapter, job)
                 if not passed_now:
@@ -199,9 +225,6 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
             st.note = (last_res.note if last_res else "") + "；所有倍速都未获服务端确认"
             log.warning("视频任务点 %s 未通过：%s", job.title[:30], st.note)
             return st
-        except Exception as exc:  # noqa: BLE001
-            log.warning("浏览器播放失败，回退 requests 上报: %s", exc)
-            st.note = f"浏览器引擎异常: {exc}"
         except Exception as exc:  # noqa: BLE001
             log.warning("浏览器播放失败，回退 requests 上报: %s", exc)
             st.note = f"浏览器引擎异常: {exc}"
@@ -315,13 +338,18 @@ def handle_job(
     if job.kind == "quiz":
         if not cfg.task.do_quiz:
             return TaskStat(kind="quiz", title=job.title, skipped=True, note="do_quiz=false")
+        # 考试单独一道闸：默认关（有监考/限时），别拿测验的胆子做考试
+        if job.extra.get("is_exam") and not cfg.task.do_exam:
+            return TaskStat(kind="quiz", title=job.title, skipped=True,
+                            note="疑似考试/限时测验，do_exam=false 跳过")
         from .quiz import run_quiz, run_quiz_browser
 
         job_id = job.job_id or str(job.extra.get("card", {}).get("workid", ""))
         if not job_id:
             return TaskStat(kind="quiz", title=job.title, skipped=True, note="无 workid")
 
-        if cfg.video.engine == "browser":
+        # 走哪条通道由 [quiz] engine 决定，与视频倍速引擎解耦
+        if cfg.quiz.engine == "browser":
             try:
                 player = get_player(cfg, api)
                 res = run_quiz_browser(player, api, ai, cfg, course, chapter, job_id, title=job.title)
@@ -331,6 +359,10 @@ def handle_job(
                     ok=res.accepted > 0 and res.submitted,
                     skipped=res.accepted == 0,
                     note=res.message,
+                    submitted=res.submitted,
+                    saved=res.saved,
+                    blocked=res.blocked,
+                    score=res.score,
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning("浏览器答题失败，回退接口方式: %s", exc)
@@ -342,6 +374,10 @@ def handle_job(
             ok=res.submitted or (cfg.runtime.dry_run and res.accepted > 0),
             skipped=not res.submitted and res.accepted == 0,
             note=res.message,
+            submitted=res.submitted,
+            saved=res.saved,
+            blocked=res.blocked,
+            score=res.score,
         )
 
     return TaskStat(kind=job.kind or "unknown", title=job.title, skipped=True, note="未识别的任务点类型")

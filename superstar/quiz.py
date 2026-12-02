@@ -52,9 +52,58 @@ class QuizResult:
     accepted: int = 0
     skipped: int = 0
     submitted: bool = False
+    saved: bool = False          # 只存了草稿（暂时保存）
+    blocked: bool = False        # 被 min_score_ratio 等策略主动拦截，没有提交
+    already: bool = False        # 之前已经交过
     score: str = ""
     answers: list[Answer] = field(default_factory=list)
     message: str = ""
+
+
+# ====================================================================== 通用 ====
+def normalize_options(raw: Any) -> list[tuple[str, str]]:
+    """把 JS / JSON 传来的选项统一成 [(字母, 文本)]。
+
+    为什么要有这个函数：
+        页面抓下来的选项可能是 {k,v} 对象、可能是 "A. 文本" 字符串，
+        还可能因为选择器命中重叠而重复。这里统一做三件事：
+          1. 字母取出来、大写、只留一位；
+          2. 同一个字母只保留第一条（重复的直接丢，避免 ("B","A") 这种垃圾）；
+          3. 没有字母的按 A/B/C… 顺序补。
+    """
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for o in raw or []:
+        k = v = ""
+        if isinstance(o, dict):
+            k = str(o.get("k") or o.get("letter") or o.get("key") or "")
+            v = str(o.get("v") or o.get("text") or o.get("value") or "")
+        elif isinstance(o, (list, tuple)) and len(o) >= 2:
+            k, v = str(o[0]), str(o[1])
+        else:
+            s = str(o or "").strip()
+            m = _OPT_SPLIT.match(s)
+            if m:
+                k, v = m.group(1), m.group(2)
+            else:
+                v = s
+        k = re.sub(r"[^A-Za-z]", "", k).upper()[:1]
+        v = re.sub(r"\s+", " ", v or "").strip()
+        if not v:
+            continue
+        # 整个「选项文本」只有一个字母 = 那是选项字母本身，不是选项内容。
+        # 旧版选择器把容器和字母 span 各抓一次，产生的正是这种东西。
+        if len(v) == 1 and v.isascii() and v.isalpha():
+            continue
+        if not k or k in seen:
+            if k and k in seen:
+                continue      # 同字母的第二条 = 选择器命中重叠，丢掉
+            k = next((chr(65 + i) for i in range(26) if chr(65 + i) not in seen), "")
+        if not k:
+            continue
+        seen.add(k)
+        out.append((k, v[:200]))
+    return out
 
 
 # ====================================================================== 解析 ====
@@ -236,6 +285,35 @@ def parse_any(payload: dict[str, Any]) -> list[Question]:
     if isinstance(js, dict):
         return parse_questions_json(js)
     return []
+
+
+def questions_from_items(items: list[dict[str, Any]]) -> list[Question]:
+    """把 JS_WORK_PICK 抓到的 items 转成 Question。
+
+    quiz 和 homework 共用这一份，避免两边各写一套解析然后慢慢跑偏。
+    items 里每条形如：
+        {id, type, stem, opts:[{k,v}], imgs:[...], rect:{...}, score}
+    """
+    out: list[Question] = []
+    for i, it in enumerate(items, 1):
+        if not isinstance(it, dict):
+            continue
+        stem = str(it.get("stem") or "").strip()
+        if not stem:
+            continue
+        opts = normalize_options(it.get("opts"))
+        out.append(
+            Question(
+                qid=str(it.get("id") or i),
+                qtype=detect_type(str(it.get("type") or "") + " " + stem, len(opts)),
+                stem=stem[:600],
+                options=opts,
+                images=list(it.get("imgs") or []),
+                rect=it.get("rect"),
+                score=float(it.get("score") or 0),
+            )
+        )
+    return out
 
 
 # ====================================================================== 作答 ====
@@ -459,33 +537,20 @@ def run_quiz_browser(
         data = {}
 
     items = data.get("items") or []
-    res.total = len(items)
+    dropped = int(data.get("dropped") or 0)
+    if dropped:
+        log.warning("有 %d 个题目节点没提到题干（卷头/容器节点），已跳过", dropped)
     if not items:
         res.message = "页面上没有找到题目节点（可能这一节没有测验）"
         log.warning(res.message)
         return res
 
-    questions: list[Question] = []
-    for i, it in enumerate(items, 1):
-        stem = str(it.get("stem") or "").strip()
-        type_hint = str(it.get("type") or "")
-        opts: list[tuple[str, str]] = []
-        for j, o in enumerate(it.get("opts") or []):
-            m = _OPT_SPLIT.match(str(o).strip())
-            if m:
-                opts.append((m.group(1).upper(), m.group(2).strip()[:200]))
-            else:
-                opts.append((chr(ord("A") + j), str(o).strip()[:200]))
-        questions.append(
-            Question(
-                qid=str(it.get("id") or i),
-                qtype=detect_type(type_hint + " " + stem, len(opts)),
-                stem=stem[:600],
-                options=opts,
-                images=list(it.get("imgs") or []),
-                rect=it.get("rect"),
-            )
-        )
+    questions = questions_from_items(items)
+    res.total = len(questions)
+    if not questions:
+        res.message = "题目节点都在，但题干全为空（页面结构可能变化）"
+        log.warning(res.message)
+        return res
 
     shots = ocr_questions(questions, player, cfg)
     from .vision import VisionAnswerer
@@ -563,9 +628,10 @@ def run_quiz_browser(
         _t.sleep(2)
         page_now = player.eval_in_ctx(ctx, "(document.body?document.body.innerText:'').replace(/\\s+/g,' ').slice(0,200)", 12) if ctx else player.page_text(200)
         res.submitted = bool(sub.get("confirmed")) or ("提交成功" in str(page_now)) or ("已完成" in str(page_now))
-        score = _extract_score({"text": str(page_now)})
-        if score:
-            res.score = score
+        if cfg.quiz.record_score:
+            score = _extract_score({"text": str(page_now)})
+            if score:
+                res.score = score
         res.message += f"；提交={sub.get('confirmed')}；页面={str(page_now)[:60]}"
 
     if "font-cxsecret" in json.dumps(items, ensure_ascii=False):

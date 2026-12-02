@@ -78,6 +78,9 @@ class Answer:
     source: str = "none"       # db | ai | rule | none
     reason: str = ""
     accepted: bool = False     # 是否达到 accuracy 阈值，可提交
+    # ---- 答案复查审计 ----
+    verify_history: list[dict[str, Any]] = field(default_factory=list)  # 每轮的 value/confidence
+    verify_agreement: float = 1.0    # 各轮一致比例（1.0 = 全部一致）
 
     def __str__(self) -> str:
         return f"{self.question.qid}:{self.value or '-'}({self.confidence:.2f},{self.source})"
@@ -157,7 +160,19 @@ SYSTEM_PROMPT = """你是中国高校在线课程的答题助手，精通各学�
    - 填空题：多个空用 ||| 分隔，按顺序给出
    - 简答题：60 字以内直接作答
 4. confidence 是你对答案正确性的真实把握，不确定就写低值，不要一律写 0.9。
-5. 如果题目信息不足以判断，answer 写 ""，confidence 写 0.0。"""
+5. 如果题目信息不足以判断，answer 写 ""，confidence 写 0.0。
+
+【多选题必须逐项校验，这是最容易出错的地方】
+多选题错一个选项就整题 0 分，所以务必：
+- 把每个选项拿去和题干逐一比对，看它是否严格满足题干的全部限定词
+  （如「基本」「主要」「一定」「必须」「全部」「属于」「包括」）。
+- 题干说的是「包括」「构成要素」这类开放性表述时，凡是确实属于该范畴的都要选，
+  不要因为「看起来次要」就漏选。
+- 题干有明确限定（如「仅」「只」「不属于」）时，不要多选。
+- 常见陷阱：选项本身说法正确但超出题干范围 → 不选；
+  选项表述正确且属于题干所问范畴 → 必选。
+- 选完后自检一遍：漏选和多选各会失分，逐个问「这个选项放进答案里站得住吗」。
+- 只有一个正确答案时说明题干其实在问单选，此时只给一个字母。"""
 
 
 class AIAnswerer:
@@ -216,10 +231,53 @@ class AIAnswerer:
             return rule or Answer(question=q, confidence=0.0, source="none", reason="AI 无响应")
 
         best.question = q
-        # 主观题（填空/简答/论述）没有唯一标准答案，AI 的 confidence 天然偏低，
-        # 用同一套阈值会把整题丢掉，所以这里单独放宽：只要有内容就采纳。
-        subjective = q.qtype in ("fill", "short")
-        threshold = 0.3 if subjective else self.ai.accuracy
+
+        # ---------- 独立答案复查 ----------
+        # 只对客观题做（主观题文本天然不同，投票无意义）。
+        # 每轮都是全新调用、不带任何历史、明确要求无视先前结论，避免「浑水摸鱼」。
+        if (
+            self.ai.verify_rounds > 0
+            and q.qtype in ("single", "multiple", "judge")
+            and best.value
+        ):
+            rounds: list[Answer] = []
+            for i in range(self.ai.verify_rounds):
+                extra = self._ask_verify(q, i)
+                if extra is None:
+                    log.warning("复查第 %d 轮无响应（%s），本轮作废", i + 1, q.qid)
+                    continue
+                rounds.append(extra)
+
+            if rounds:
+                winner, agreement, history = self._vote([best] + rounds)
+                log.info(
+                    "复查 %s（%s）：%s → 一致率 %.0f%%",
+                    q.qid, q.qtype,
+                    " / ".join(f"{h['value'] or '-'}@{h['confidence']:.2f}" for h in history),
+                    agreement * 100,
+                )
+                if agreement < self.ai.verify_min_agreement:
+                    log.warning(
+                        "复查一致率仅 %.0f%%（低于 %.0f%%），答案 %r 存疑，已采用多数派",
+                        agreement * 100, self.ai.verify_min_agreement * 100, winner.value,
+                    )
+                winner.question = q
+                winner.verify_history = history
+                winner.verify_agreement = agreement
+                winner.source = "ai+verify"
+                best = winner
+            else:
+                log.warning("复查全部失败（%s），沿用首次答案", q.qid)
+
+        # 主观题（填空/简答/论述）没有唯一标准答案，AI 的 confidence 天然偏低；
+        # 选择题则是「空着一定 0 分，填了至少有概率对」，所以阈值也放低——
+        # 宁可猜一个也别留白。
+        if q.qtype in ("fill", "short"):
+            threshold = 0.3
+        elif q.qtype in ("single", "multiple", "judge"):
+            threshold = min(self.ai.accuracy, 0.5)
+        else:
+            threshold = self.ai.accuracy
         if best.confidence >= threshold:
             best.accepted = True
             self.db.put(q, best)
@@ -233,6 +291,137 @@ class AIAnswerer:
             else:
                 best.accepted = False
         return best
+
+    def _ask_verify(self, q: Question, round_idx: int) -> Answer | None:
+        """独立复查：全新上下文、不透露任何前次结论、强制重新推演。
+
+        与 _ask 的区别：
+          - prompt 明确要求「当成第一次见到」，不允许参考先前判断
+          - temperature 递增，降低同一错误被重复命中的概率
+          - 每轮只带 system + 本题，绝不携带任何历史对话
+        """
+        user = q.render()
+        user += (
+            f"\n\n【独立复核 第 {round_idx + 1} 轮】\n"
+            "这道题此前已经有过一次判断，但你必须完全无视它，把本题当成第一次见到：\n"
+            "1) 重新逐字读题干，标出所有限定词（仅/都/必须/属于/包括/不属于…）；\n"
+            "2) 逐个选项独立评估：这个选项成立吗？它是否落在题干所问的范围内？\n"
+            "3) 不要因为「上一次大概选了什么」而倾向某个答案；\n"
+            "4) 多选题要分别检查漏选和多选两种风险；\n"
+            "5) 给出你自己独立得出的结论和真实把握度。"
+        )
+        if q.qtype == "judge" and not q.options:
+            user += "\n\n（这是判断题，答 正确 或 错误）"
+
+        body = {
+            "model": self.ai.model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user},
+            ],
+            # 温度递增：让几轮之间产生差异性，避免同样的错误被复现
+            "temperature": round(self.ai.temperature + 0.15 * (round_idx + 1), 2),
+            "max_tokens": self.ai.max_tokens,
+            "stream": False,
+        }
+        return self._post_and_parse(q, body, tag=f"verify#{round_idx + 1}")
+
+    def _post_and_parse(self, q: Question, body: dict[str, Any], tag: str = "") -> Answer | None:
+        """发一次请求并解析成 Answer（_ask / _ask_verify 共用）。"""
+        headers = {"Content-Type": "application/json"}
+        if self.ai.api_key:
+            headers["Authorization"] = f"Bearer {self.ai.api_key}"
+
+        gap = time.time() - self._last_call
+        if gap < 1.0:
+            time.sleep(1.0 - gap)
+        self._last_call = time.time()
+
+        try:
+            r = requests.post(
+                self.ai.endpoint,
+                headers=headers,
+                json=body,
+                timeout=min(self.ai.timeout, self.ai.per_question_timeout),
+                proxies=self.cfg.network.proxies or None,
+            )
+        except requests.RequestException as exc:
+            log.warning("AI 请求失败(%s): %s", tag, exc)
+            return None
+
+        if r.status_code != 200:
+            log.warning("AI 接口 %s(%s): %s", r.status_code, tag, (r.text or "")[:300])
+            return None
+        try:
+            js = r.json()
+            content = js["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            log.warning("AI 响应解析失败(%s): %s / %s", tag, exc, (r.text or "")[:200])
+            return None
+
+        data = self._extract_json(content)
+        if not data:
+            log.debug("AI 未回 JSON(%s): %s", tag, content[:200])
+            return Answer(question=q, value="", confidence=0.0, source="ai", reason=content[:80])
+
+        raw_ans = str(data.get("answer", "")).strip()
+        conf = self._to_float(data.get("confidence"), 0.0)
+        value = self._normalize(q, raw_ans)
+        if not value:
+            conf = 0.0
+        log.debug("AI 作答(%s) %s -> %s (%.2f)", tag, q.qid, value, conf)
+        return Answer(
+            question=q,
+            value=value,
+            confidence=conf,
+            source="ai",
+            reason=str(data.get("reason", ""))[:120],
+        )
+
+    def _vote(self, answers: list[Answer]) -> tuple[Answer, float, list[dict[str, Any]]]:
+        """对多轮结果投票：多数派胜出，平票取置信度高的。
+
+        返回 (最终答案, 一致性比例, 审计记录)。
+        """
+        valid = [a for a in answers if a is not None]
+        if not valid:
+            return Answer(question=None, value="", confidence=0.0, source="none"), 0.0, []
+
+        def norm(a: Answer) -> str:
+            return (a.value or "").strip().upper()
+
+        tally: dict[str, int] = {}
+        for a in valid:
+            k = norm(a)
+            tally[k] = tally.get(k, 0) + 1
+
+        total = len(valid)
+        # 空答案不参与竞争（除非全部为空）
+        non_empty = {k: v for k, v in tally.items() if k}
+        pool = non_empty or tally
+        top_votes = max(pool.values())
+        leaders = [k for k, v in pool.items() if v == top_votes]
+
+        if len(leaders) == 1:
+            winner_key = leaders[0]
+        else:
+            # 平票：在并列的答案里选置信度之和最高的那一组
+            best_sum = -1.0
+            winner_key = leaders[0]
+            for k in leaders:
+                s = sum(a.confidence for a in valid if norm(a) == k)
+                if s > best_sum:
+                    best_sum = s
+                    winner_key = k
+
+        winner = next((a for a in valid if norm(a) == winner_key), valid[0])
+        agreement = top_votes / total if total else 0.0
+
+        history = [
+            {"round": i + 1, "value": a.value, "confidence": round(a.confidence, 3)}
+            for i, a in enumerate(valid)
+        ]
+        return winner, agreement, history
 
     def _ask(self, q: Question, attempt: int = 0) -> Answer | None:
         user = q.render()

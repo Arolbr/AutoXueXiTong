@@ -27,6 +27,16 @@ class CaptchaBlocked(RuntimeError):
     """学习通风控拦截（202 + 9010 图片验证码）。"""
 
 
+# 考试类任务点：有监考/限时，[task] do_exam 默认关。
+# 只看标题，不去猜 worktype 的语义（猜错会把普通测验当考试跳过）。
+_EXAM_HINTS = ("考试", "期末", "期中", "补考", "统考", "重考", "补考")
+
+
+def _looks_like_exam(title: str) -> bool:
+    t = title or ""
+    return any(k in t for k in _EXAM_HINTS)
+
+
 # ====================================================================== 数据模型 ====
 @dataclass
 class Course:
@@ -624,6 +634,7 @@ class ChaoxingAPI:
                         "face_enc": a.get("videoFaceCaptureEnc", ""),
                         "play_time": a.get("playTime", 0),
                         "module": module,
+                        "is_exam": _looks_like_exam(name),
                         "raw": a,
                     },
                 )
@@ -683,7 +694,12 @@ class ChaoxingAPI:
                         job_id=wid,
                         title=str(data.get("title") or f"测验{wid}")[:60],
                         finished=finished,
-                        extra={"worktype": data.get("worktype", ""), "mid": data.get("mid", ""), "raw": data},
+                        extra={
+                            "worktype": data.get("worktype", ""),
+                            "mid": data.get("mid", ""),
+                            "is_exam": _looks_like_exam(str(data.get("title") or "")),
+                            "raw": data,
+                        },
                     )
                 )
                 continue
@@ -811,7 +827,7 @@ class ChaoxingAPI:
             dtoken=dtoken,
             duration=duration,
             finished=finished or status in {"1", "pass", "finished"},
-            extra={"property": props, "raw": att},
+            extra={"property": props, "raw": att, "is_exam": _looks_like_exam(title) if kind == "quiz" else False},
         )
 
     # ------------------------------------------------------------------ 视频 ----

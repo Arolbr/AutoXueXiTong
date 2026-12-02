@@ -106,6 +106,70 @@ check("只收达标题", len(body["pairs"]) == 2, str(body["pairs"]))
 check("json 格式", '"1": "B"' in body["json"], body["json"])
 check("flat 格式", body["flat"].get("answer[0]") == "B", str(body["flat"]))
 
+print("== 7. 选项归一（防止脏选项进 AI）==")
+from superstar.quiz import normalize_options  # noqa: E402
+
+# 新版 JS 输出的形状：{k,v}
+new_shape = normalize_options([
+    {"k": "A", "v": "数量性"}, {"k": "B", "v": "总体性"},
+    {"k": "C", "v": "具体性"}, {"k": "D", "v": "差异性"},
+])
+check("新形状 4 项", len(new_shape) == 4, new_shape)
+check("字母 A-D", "".join(k for k, _ in new_shape) == "ABCD", new_shape)
+check("文本无字母残留", new_shape[0][1] == "数量性", new_shape[0][1])
+
+# 字符串形状（兼容旧页面/href 兜底）
+str_shape = normalize_options(["A、逻辑性审核", "B、准确性审核", "C、适用性审核"])
+check("字符串 3 项", [k for k, _ in str_shape] == ["A", "B", "C"], str_shape)
+check("字符串文本", str_shape[1][1] == "准确性审核", str_shape[1][1])
+
+# 旧实现的污染形状：重复字母 + 只有字母的假选项，必须被丢掉，
+# 而且丢掉假选项后，真正的 B 还能补回来。
+dirty = normalize_options([{"k": "A", "v": "数量性"}, {"k": "B", "v": "A"},
+                           {"k": "B", "v": "总体性"}, {"k": "D", "v": "B"}])
+check("单字母假选项被丢弃", [k for k, _ in dirty] == ["A", "B"], dirty)
+check("真选项补回 B", dict(dirty).get("B") == "总体性", dirty)
+
+print("== 8. 作业剩余时间 / 配置开关 ==")
+from superstar.homework import parse_remaining_hours  # noqa: E402
+
+check("剩余276小时47分钟", abs((parse_remaining_hours("… 剩余276小时47分钟") or 0) - 276.78) < 0.1)
+check("剩余3天2小时", parse_remaining_hours("剩余3天2小时") == 74)
+check("剩余40分钟", abs((parse_remaining_hours("剩余40分钟") or 0) - 0.667) < 0.01)
+check("已截止", parse_remaining_hours("已截止") == 0)
+check("没写剩余时间", parse_remaining_hours("待批阅 智能分析") is None)
+check("答题通道路由", cfg.quiz.engine in {"browser", "requests"}, cfg.quiz.engine)
+# config.ini 里 double_check=true 且 verify_rounds=0 时，应折算成 1 轮复核
+check("double_check 会落到 verify_rounds", cfg.ai.verify_rounds >= 1, cfg.ai.verify_rounds)
+check("min_score_ratio 读到", 0 < cfg.homework.min_score_ratio <= 1, cfg.homework.min_score_ratio)
+
+print("== 9. items -> Question（模拟新区块输出）==")
+from superstar.quiz import questions_from_items  # noqa: E402
+
+SIM = [
+    {"id": "405843386", "type": "填空题", "stem": "变动成本法于20世纪30年代起源于____，最初用于企业内部管理。",
+     "opts": [], "score": 20},
+    {"id": "405843387", "type": "判断题", "stem": "变动成本法最初起源于19世纪的英国，主要用于企业对外财务报告编制。",
+     "opts": [{"k": "A", "v": "对"}, {"k": "B", "v": "错"}], "score": 20},
+    {"id": "405843388", "type": "判断题", "stem": "变动成本法20世纪30年代起源于美国，最初用于企业内部管理。",
+     "opts": [{"k": "A", "v": "对"}, {"k": "B", "v": "错"}], "score": 20},
+    {"id": "405843389", "type": "简答题", "stem": "请简述变动成本法将固定制造费用作为期间成本处理的理论依据。",
+     "opts": [], "score": 20},
+    {"id": "405843390", "type": "多选题", "stem": "下列关于变动成本法理论依据的表述中，正确的有（）。",
+     "opts": [{"k": "A", "v": "固定制造费用与生产能力相关"}, {"k": "B", "v": "固定制造费用不受产量影响"},
+              {"k": "C", "v": "固定制造费用应计入当期损益"}, {"k": "D", "v": "固定制造费用应计入产品成本"},
+              {"k": "E", "v": "固定制造费用应按产量分摊"}], "score": 20},
+]
+qs_sim = questions_from_items(SIM)
+check("5 题", len(qs_sim) == 5, len(qs_sim))
+check("q1 填空", qs_sim[0].qtype == "fill", qs_sim[0].qtype)
+check("q2 判断", qs_sim[1].qtype == "judge", qs_sim[1].qtype)
+check("q2 选项 2 个", [k for k, _ in qs_sim[1].options] == ["A", "B"], qs_sim[1].options)
+check("q2 选项文本", dict(qs_sim[1].options)["A"] == "对", qs_sim[1].options)
+check("q5 多选", qs_sim[4].qtype == "multiple", qs_sim[4].qtype)
+check("q5 选项 A-E", [k for k, _ in qs_sim[4].options] == list("ABCDE"), qs_sim[4].options)
+check("题分读到", qs_sim[4].score == 20, qs_sim[4].score)
+
 print()
 print("失败项:", FAIL)
 sys.exit(1 if FAIL else 0)

@@ -16,13 +16,40 @@ from .ai import AIAnswerer
 from .api import ChaoxingAPI, Course
 from .config import Config
 from .logger import get
-from .quiz import QuizResult, answer_questions, detect_type
+from .quiz import (
+    QuizResult,
+    answer_questions,
+    questions_from_items,
+)
 
 log = get("homework")
 
 _SUBJECTIVE = re.compile(r"简答|论述|问答|名词解释|计算|分析|案例|讨论|填空")
 
-NO_WORK_HINTS = ("暂无作业", "0/0")
+# 剩余时间：列表条目里形如「剩余276小时47分钟」「剩余3天2小时」
+_DEADLINE_RE = re.compile(
+    r"剩余\s*(\d+)\s*天\s*(\d+)\s*小时"
+    r"|剩余\s*(\d+)\s*小时\s*(\d+)\s*分钟"
+    r"|剩余\s*(\d+)\s*分钟"
+)
+_EXPIRED_HINTS = ("已截止", "已过期", "已结束", "已超时")
+# 已经交过的条目（这些是「待批阅 / 已批阅」，不用看剩余时间）
+_SUBMITTED_HINTS = ("待批阅", "已批阅", "已交", "已完成", "已提交")
+
+
+def parse_remaining_hours(text: str) -> float | None:
+    """从作业列表文案里解析「还剩多少小时」；没写就返回 None。"""
+    t = text or ""
+    if any(k in t for k in _EXPIRED_HINTS):
+        return 0.0
+    m = _DEADLINE_RE.search(t)
+    if not m:
+        return None
+    if m.group(1) is not None:
+        return int(m.group(1)) * 24 + int(m.group(2))
+    if m.group(3) is not None:
+        return int(m.group(3)) + int(m.group(4)) / 60.0
+    return int(m.group(5)) / 60.0
 
 
 @dataclass
@@ -32,6 +59,7 @@ class HomeworkItem:
     text: str = ""
     answer_id: str = ""
     url: str = ""
+    remaining_hours: float | None = None
 
     def __str__(self) -> str:
         return f"{self.title} (workId={self.work_id})" if self.work_id else self.title
@@ -62,6 +90,18 @@ def list_homeworks(player, cfg: Config, course: Course) -> list[HomeworkItem]:
         title = re.split(r"\s{2,}|;|截止|未交|已交|待做|已完成", text)[0].strip()[:60]
         if cfg.homework.homework_ids and int(wid) not in set(cfg.homework.homework_ids):
             continue
+        # 剩余时间低于下限就不做（已交过的不受这条限制，交给后面的「已提交」判断）
+        hours = parse_remaining_hours(text)
+        if (
+            hours is not None
+            and hours < cfg.homework.min_remaining_hours
+            and not any(k in text for k in _SUBMITTED_HINTS)
+        ):
+            log.info(
+                "作业《%s》剩余 %.1f 小时 < min_remaining_hours=%.1f，跳过",
+                title or wid, hours, cfg.homework.min_remaining_hours,
+            )
+            continue
         out.append(
             HomeworkItem(
                 work_id=wid,
@@ -69,6 +109,7 @@ def list_homeworks(player, cfg: Config, course: Course) -> list[HomeworkItem]:
                 text=text,
                 answer_id=str(it.get("answer_id") or ""),
                 url=str(it.get("url") or ""),
+                remaining_hours=hours,
             )
         )
     log.info("课程《%s》独立作业 %d 条", course.title, len(out))
@@ -89,8 +130,6 @@ def homework_url(course: Course, item: HomeworkItem) -> str:
 
 def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Course, item: HomeworkItem) -> QuizResult:
     """打开作业页 -> 提取题目 -> AI 作答 -> 存草稿。"""
-    from .quiz import Question, _OPT_SPLIT  # 局部导入避免循环
-
     res = QuizResult()
     if not item.work_id:
         res.message = "没有 workId，跳过"
@@ -111,13 +150,16 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
     # 那里没有可点选项，硬填会 0 题甚至误判，直接跳过。
     page_now = player.page_text(400)
     if any(k in page_now for k in ("提交时间", "查看详情", "作业详情", "已批阅", "待批阅")):
+        res.already = True
         res.message = f"作业《{item.title}》已提交过（{page_now[:40]}），跳过"
-        res.submitted = True
         log.info(res.message)
         return res
 
     items = data.get("items") or []
-    # 详情页的顶部成绩栏会被 .questionLi 误抓进来，按题干特征剔掉
+    dropped = int(data.get("dropped") or 0)
+    if dropped:
+        log.warning("作业《%s》有 %d 个节点没提到题干（卷头/容器），已跳过", item.title, dropped)
+    # 详情页的顶部成绩栏会被 .questionLi 误抓进来，按题干特征再筛一遍
     junk = ("题量:", "题量：", "满分:", "满分：", "作答时间", "智能分析", "作业详情")
     items = [
         it for it in items
@@ -129,27 +171,12 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
         log.warning(res.message)
         return res
 
-    questions: list[Question] = []
-    for i, it in enumerate(items, 1):
-        stem = str(it.get("stem") or "").strip()
-        opts: list[tuple[str, str]] = []
-        for j, o in enumerate(it.get("opts") or []):
-            m = _OPT_SPLIT.match(str(o).strip())
-            if m:
-                opts.append((m.group(1).upper(), m.group(2).strip()[:200]))
-            else:
-                opts.append((chr(ord("A") + j), str(o).strip()[:200]))
-        questions.append(
-            Question(
-                qid=str(it.get("id") or i),
-                qtype=detect_type(str(it.get("type") or "") + " " + stem, len(opts)),
-                stem=stem[:600],
-                options=opts,
-                images=list(it.get("imgs") or []),
-                rect=it.get("rect"),
-                score=float(it.get("score") or 0),
-            )
-        )
+    questions = questions_from_items(items)
+    res.total = len(questions)
+    if not questions:
+        res.message = "作业页的题目节点都在，但题干全为空"
+        log.warning(res.message)
+        return res
 
     if cfg.homework.skip_subjective and all(_SUBJECTIVE.search(q.qtype + q.stem) for q in questions):
         res.message = "全部是主观题且 skip_subjective=true，跳过"
@@ -184,13 +211,15 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
         elif q.qtype == "short":
             text_pairs.append({"qid": q.qid, "values": [a.value]})
 
+    # 填空/简答要先点开作答框，UEditor 和隐藏 input#answer{qid} 才会被创建出来，
+    # 否则 fill_text_answers 找不到富文本框，一个字都写不进去。
+    if text_pairs:
+        player.open_text_editors([p["qid"] for p in text_pairs])
+        time.sleep(1.5)
+
     filled = player.fill_answers(pairs) if pairs else {"filled": 0, "details": []}
     filled_text = player.fill_text_answers(text_pairs) if text_pairs else {"filled": 0, "details": []}
     total_filled = filled.get("filled", 0) + filled_text.get("filled", 0)
-    res.message = (
-        f"AI 作答 {res.accepted}/{res.total}，"
-        f"已填选择 {filled.get('filled', 0)} 题、填空/简答 {filled_text.get('filled', 0)} 题"
-    )
 
     # ---- 空题扣分预估：答不出来的题按分值扣掉，低于阈值就不交 ----
     total_score = sum(q.score for q in questions)
@@ -199,14 +228,23 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
     expected_score = total_score - blank_score
     ratio = (expected_score / total_score) if total_score > 0 else 1.0
     score_blocked = False
-    res.message += f"；预估 {expected_score:.0f}/{total_score:.0f} 分（{ratio:.0%}）"
+
+    # 消息按段落拼，最后一次性输出——旧代码最后一行直接把前面的
+    # 「提交=True / 已阻止提交 / 已存草稿」全冲掉，等于什么都没告诉用户。
+    head = (
+        f"作业 {res.total} 题，AI 作答 {res.answered}（达标 {res.accepted}）；"
+        f"已填选择 {filled.get('filled', 0)} 题、填空/简答 {filled_text.get('filled', 0)} 题"
+    )
+    tail: list[str] = []
+    if total_score > 0:
+        tail.append(f"预估 {expected_score:.0f}/{total_score:.0f} 分（{ratio:.0%}）")
 
     if total_score > 0 and ratio < cfg.homework.min_score_ratio:
         score_blocked = True
-        res.message += (
-            f"；⚠ 空题 {len(blank)} 道共 {blank_score:.0f} 分，"
-            f"预估得分率 {ratio:.0%} < {cfg.homework.min_score_ratio:.0%}，"
-            f"**已阻止提交**（即使 auto_submit=true 也不交）"
+        res.blocked = True
+        tail.append(
+            f"⚠ 空题 {len(blank)} 道共 {blank_score:.0f} 分，预估得分率 {ratio:.0%} "
+            f"< {cfg.homework.min_score_ratio:.0%}，已阻止提交"
         )
         log.warning(
             "作业《%s》空题 %d 道（%s），预估 %d/%d 分（%.0f%%）低于阈值 %.0f%%，不提交",
@@ -218,42 +256,53 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
 
     # ---- 自动提交 ----
     if cfg.runtime.dry_run:
-        res.message += "（演练模式，未提交）"
+        tail.append("演练模式，未提交")
     elif score_blocked:
         # 分数不达标时一律不交，只存草稿方便复核
         if total_filled > 0:
             saved = player.save_draft_page()
-            res.message += f"；已存草稿={saved.get('saved')}"
+            res.saved = bool(saved.get("saved"))
+            tail.append(f"已存草稿={res.saved}")
+        else:
+            tail.append("分数不达标且没有可填的题，未保存")
     elif not cfg.homework.auto_submit:
         # 只填 DOM 不点保存，服务端不会有任何记录（页面一关就没了）。
         # 所以这里至少点「暂时保存」，把答案存成草稿。
         if total_filled > 0:
             saved = player.save_draft_page()
-            res.message += f"；已存草稿={saved.get('saved')}（auto_submit=false，未正式提交）"
+            res.saved = bool(saved.get("saved"))
+            tail.append(f"已存草稿={res.saved}（auto_submit=false，未正式提交）")
         else:
-            res.message += "；没有可填的题，未保存"
+            tail.append("没有可填的题，未保存")
     elif total_filled == 0:
-        res.message += "；没有可填的题，不提交"
+        tail.append("没有可填的题，不提交")
     else:
         sub = player.submit_page(confirm=True)
         time.sleep(2)
         page_now = player.page_text(200)
         res.submitted = bool(sub.get("confirmed")) or ("已提交" in page_now) or ("提交成功" in page_now)
-        res.message += f"；提交={sub}；页面={page_now[:60]}"
+        tail.append(f"提交={res.submitted}；页面={page_now[:40]}")
 
     draft_dir = cfg.storage.data_dir / "homework_drafts"
     draft_dir.mkdir(parents=True, exist_ok=True)
-    (draft_dir / f"{item.work_id or 'unknown'}.json").write_text(
+    draft_path = draft_dir / f"{item.work_id or 'unknown'}.json"
+    draft_path.write_text(
         json.dumps(
             {
                 "work_id": item.work_id,
                 "course": course.key,
                 "title": item.title,
+                "submitted": res.submitted,
+                "saved": res.saved,
+                "blocked": res.blocked,
                 "questions": [
-                    {"qid": q.qid, "type": q.qtype, "stem": q.stem, "options": q.options} for q in questions
+                    {"qid": q.qid, "type": q.qtype, "stem": q.stem, "options": q.options,
+                     "score": q.score}
+                    for q in questions
                 ],
                 "answers": [
-                    {"qid": a.question.qid, "answer": a.value, "confidence": a.confidence, "source": a.source}
+                    {"qid": a.question.qid, "answer": a.value, "confidence": a.confidence,
+                     "source": a.source, "accepted": a.accepted}
                     for a in answers
                 ],
             },
@@ -262,9 +311,7 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
         ),
         encoding="utf-8",
     )
-    res.message = (
-        f"作业 {res.total} 题，AI 作答 {res.answered}（达标 {res.accepted}），"
-        f"草稿 data/homework_drafts/{item.work_id}.json"
-    )
+    tail.append(f"草稿 {draft_path.as_posix()}")
+    res.message = "；".join([head] + tail)
     log.info(res.message)
     return res

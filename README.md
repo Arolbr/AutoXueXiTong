@@ -1,7 +1,7 @@
-AutoXueXiTong · 学习通自动化
+# AutoXueXiTong · 学习通自动化
 
 自动完成学习通的**课程任务点（视频/文档/音频）、章节测验、作业**。
-所有可变参数集中在 **`config.ini`**，改配置不用动代码。因为**`config.ini`**包含敏感信息, 所以我只上传了**`config.example.ini`**
+所有可变参数集中在 **`config.ini`**，改配置不用动代码。因为**`config.ini`**包含敏感信息, 所以我只上传了**`config.example.ini`** **如果遇到问题请在Github提交Issues, 提交Issues时请描述清楚问题并且附带日志以便处理**
 
 ---
 
@@ -96,6 +96,8 @@ cookie 一般能撑几天到两周，过期重导一次即可。填了 `cookie` 
 | `low_confidence_action` | `skip` 留空 / `retry` 重问 / `guess` 蒙一个 |
 | `retry` | 低置信度重问次数 |
 | `answer_subjective` | 是否让 AI 答填空/简答 |
+| `verify_rounds` | 独立复核轮数（0=关）。只对选择/判断生效，投票定案 |
+| `verify_min_agreement` | 多数派占比低于此值只告警，仍按多数派提交 |
 | `temperature` / `max_tokens` / `timeout` | 采样与超时 |
 
 置信度是模型自评，不是真实正确率。经验值：
@@ -107,10 +109,13 @@ cookie 一般能撑几天到两周，过期重导一次即可。填了 `cookie` 
 `[quiz] double_check = true` 会让 AI 把答案再复核一遍，慢约一倍、准确率略高。
 
 ### [quiz] 测验
-`auto_submit` 自动提交、`submit_retry` 提交重试、`record_score` 记录分数。
+`engine` 答题通道（`browser` 页面内点选 / `requests` 纯接口），`auto_submit` 自动提交、`submit_retry` 提交重试、`record_score` 记录分数。
+`double_check = true` 现在等价于 `[ai] verify_rounds = 1`（独立复核一轮再提交）。
 
 ### [homework] 作业
-`auto_submit`（默认 **false**）、`homework_ids` 指定作业、`skip_subjective` 跳过主观题、`min_remaining_hours` 剩余时间下限。
+`auto_submit`（默认 **false**）、`homework_ids` 指定作业、`skip_subjective` 跳过主观题、
+`min_remaining_hours` 剩余时间下限（从列表里的「剩余 276 小时」解析）、
+`min_score_ratio` 预估得分率低于此值就只存草稿不交卷。
 
 ### [network] 网络
 `proxy`（如 `http://127.0.0.1:7890`）、`timeout`、`retries`、`concurrency`（建议 1~2）、`rate_limit`、`user_agent`。
@@ -232,8 +237,8 @@ GET /mooc-ans/multimedia/log/a/{uid}/{dtoken}
 | 视频 | ✅ | 671s 视频播到 669s，学习通入库 |
 | 文档 | ✅ | 浏览器停留 + 滚动，学习通入库 |
 | 章节进度 | ✅ | 第 1.1 节的剩余任务点 **3 → 1** |
-| 测验 | ⚠️ | 没有足够多的账号, 所以对于这部分也许还有一些Bug, 我后面借到账号测试出Bug会修复的 |
-| 作业 | ⚠️ | 同上 |
+| 测验 | ⚠️ | 解析层已修（题干/选项/判断题填充），等实测数据；题库脏记录已清 |
+| 作业 | ⚠️ | 同上；另修了「统计显示 0」「结论文案被覆盖」「不点开作答框就写填空」 |
 
 跑通后的章节日志：
 
@@ -530,3 +535,34 @@ python tools\probe\test_img_chain.py
 ```
 
 会在 `data/dump/` 生成 `q1.png`、`q2.png`，直接打开看截得对不对
+
+---
+
+## 11. 2026-12-2 更新
+
+按「缺陷 → 原因 → 现在怎么做」列，改动时进行离线测试(因为作者没人脉, 借不到账号测试)
+
+| # | 缺陷 | 原因 | 修复 |
+|---|---|---|---|
+| A | 选项被污染：`("A","对") ("B","A") ("B","错") ("D","B")` | `JS_WORK_PICK` 用 `.answerBg,[class*=option],...` 的**并集**取选项，容器和里面的字母 span 各命中一次 | 只认容器选择器，字母从 `span[data]` 取、文本剥掉字母前缀，同字母只留第一条（`JS_UTIL.optPairs`） |
+| B | 第 1 题题干抓成卷头「题量/满分/作答时间」 | 整张卷子的文本被塞进第一个题目容器 | `cleanStem` 从「数字.(题型)」锚点处切、再截到下一题/下一大题；`stemOf` 依次试候选节点，卷头一律判为 junk 并丢弃（日志会报 `dropped` 条数） |
+| C | 判断题填不进去 | 页面选项是「对/错」，代码拿「正确」去 `includes` 比对，永远 false | `judgeValue` 把 `对/√/T/TRUE…` 归一成「正确」、`错/×/F…` 归一成「错误」；判断/文本型只校验「点中了某个选项」，不再拿 input 里的字母去比 |
+| D | 报告里测验提交、作业提交恒为 0 | 统计靠 `note` 里有没有「提交成功」四个字；作业那行是 `+= 0` 占位 | `TaskStat` / `QuizResult` 增加 `submitted / saved / blocked / score` 结构化字段，报告按字段统计；作业列显示 `已交/总数` + 草稿数 |
+| E | 作业的「提交=True / 已阻止提交 / 已存草稿」被最后一行覆盖 | 函数结尾重新赋值 `res.message` | 改成 head + tail 分段拼装，一次输出全部结论 |
+| F | 死代码 | `chapter_quiz_url()` 里 `return` 之后还有 40 行；`tasks.py` 重复 import 和重复 `except` | 全部删除 |
+| G | 5 个配置项写了没反应 | `double_check / record_score / do_exam / min_remaining_hours / idle_timeout` 只读不用 | 逐个接上：`double_check`→`verify_rounds=1`；`record_score` 控制分数记录；`do_exam` 拦截标题含「考试/期末/期中/补考…」的任务点；`min_remaining_hours` 按列表剩余时间过滤；`idle_timeout` 变成「连续无进度多久放弃」 |
+| H | 答题通道被视频引擎绑架 | `tasks` 里用 `cfg.video.engine` 决定测验走不走浏览器 | 新增 `[quiz] engine`，与 `[video] engine` 解耦 |
+| I | 风控页被误报成「没找到 video」 | 没有区分「真没视频」和「被拦到验证页」 | `page_blocked()` 识别验证页；播放前后各加一次「过验证码再重播」；video 元素消失的重试次数 14→20 |
+| J | 登录态、人脸照、作业草稿都在公开仓库里 | 没有 .gitignore 规则 | 补齐 `.gitignore`，并把 `cookies.json / face.jpg / answers.sqlite3 / report.json / captcha*.png / dump / *_drafts` 用 `git rm --cached` 移出索引（本地文件保留） |
+
+配套工具：
+
+```bat
+python tools\selftest.py        :: 离线自测：解析 / 加密 / 选项归一 / 剩余时间 / 配置开关
+python tools\selftest_js.py     :: 前端 JS 单测（需要 node）：题干清洗、判断题归一、选项抽取
+python tools\clean_answer_db.py :: 查题库里的脏记录（--apply 才删，删前自动备份）
+python tools\check_config.py    :: 核对 config.ini 每个键是否真的被代码读取
+```
+
+> 题库里被旧逻辑写坏的 50 条已经清掉（备份 `data/answers.sqlite3.bak-*`）。
+> 这些坏 key 的题干是卷头、选项是字母垃圾，留着只会在下次答题时命中错误答案

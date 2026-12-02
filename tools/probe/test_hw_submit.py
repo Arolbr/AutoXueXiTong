@@ -20,7 +20,7 @@ from superstar.course import parse_course_spec  # noqa: E402
 from superstar.http import ChaoxingSession  # noqa: E402
 from superstar.logger import setup  # noqa: E402
 from superstar.login import Login  # noqa: E402
-from superstar.quiz import _OPT_SPLIT, answer_questions, detect_type, ocr_questions  # noqa: E402
+from superstar.quiz import normalize_options, _OPT_SPLIT, answer_questions, detect_type, ocr_questions  # noqa: E402
 from superstar.tasks import close_player, get_player  # noqa: E402
 
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
@@ -52,10 +52,7 @@ print(f"提取 {len(items)} 题")
 questions = []
 for i, it in enumerate(items, 1):
     stem = str(it.get("stem") or "")
-    opts = []
-    for j, o in enumerate(it.get("opts") or []):
-        m = _OPT_SPLIT.match(str(o).strip())
-        opts.append((m.group(1).upper(), m.group(2).strip()) if m else (chr(65 + j), str(o).strip()))
+    opts = normalize_options(it.get("opts"))
     questions.append(Question(qid=str(it.get("id") or i),
                               qtype=detect_type(str(it.get("type") or "") + stem, len(opts)),
                               stem=stem, options=opts,

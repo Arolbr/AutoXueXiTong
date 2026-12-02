@@ -131,6 +131,10 @@ class AICfg:
     answer_subjective: bool = True
     per_question_timeout: int = 90
 
+    # ---- 答案复查：独立重新作答，投票定案（0 = 关闭）----
+    verify_rounds: int = 0          # 首次作答之外，再做几轮独立复核
+    verify_min_agreement: float = 0.5   # 至少这个比例的结果一致才采纳该答案
+
     # ---- 本地 OCR：截图转文字，绕过字体混淆（不需要 key）----
     ocr_enabled: bool = True
 
@@ -202,6 +206,9 @@ class VisionCfg:
 
 @dataclass
 class QuizCfg:
+    # 答题通道：browser=在页面里点选项/写富文本（推荐，能过 mooc-p2 校验）
+    #           requests=纯接口提交（多数课会 403，仅兜底）
+    engine: str = "browser"
     auto_submit: bool = True
     double_check: bool = False
     record_score: bool = True
@@ -308,6 +315,15 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
     n, s = sec("network"), sec("storage")
     r = sec("runtime")
 
+    # 双重校验：旧开关 double_check 现在真正生效 —— 它等价于「独立复核 1 轮」。
+    # 以前这两个键都在配置里躺着没人读，属于「改了没反应」的假开关。
+    verify_rounds = max(0, _as_int(ai.get("verify_rounds"), 0))
+    if verify_rounds == 0 and _as_bool(q.get("double_check"), False):
+        verify_rounds = 1
+    quiz_engine = q.get("engine", "browser").strip().lower() or "browser"
+    if quiz_engine not in {"browser", "requests"}:
+        quiz_engine = "browser"
+
     cfg = Config(
         account=AccountCfg(
             username=a.get("username", "").strip(),
@@ -369,6 +385,8 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
             retry=_as_int(ai.get("retry"), 2),
             answer_subjective=_as_bool(ai.get("answer_subjective"), True),
             per_question_timeout=_as_int(ai.get("per_question_timeout"), 90),
+            verify_rounds=verify_rounds,
+            verify_min_agreement=_as_float(ai.get("verify_min_agreement"), 0.5),
             ocr_enabled=_as_bool(ai.get("ocr_enabled"), True),
         ),
         vision=VisionCfg(
@@ -377,6 +395,7 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
             api_key=vs.get("api_key", "").strip(),
         ),
         quiz=QuizCfg(
+            engine=quiz_engine,
             auto_submit=_as_bool(q.get("auto_submit"), True),
             double_check=_as_bool(q.get("double_check"), False),
             record_score=_as_bool(q.get("record_score"), True),

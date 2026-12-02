@@ -187,8 +187,143 @@ JS_SCROLL = """(()=>{
   return JSON.stringify({scrolled:n, atBottom:atBottom, containers:containers});
 })()"""
 
+# ---------------------------------------------------------------- 共用 JS 工具 ----
+# 题干清洗 / 判断题归一 / 选项抽取。JS_WORK_PICK 与 JS_FILL 都复用这段，
+# tools/selftest_js.py 会把 JS_UTIL 单独交给 node 跑单元测试。
+#
+# 为什么要有 optPairs：
+#   旧实现用 `.answerBg,[class*=option],[class*=Option],.mark_letter li` 的并集取选项，
+#   容器和容器里的字母 span（class 里带 option）会各命中一次，于是每个真选项后面
+#   多出一条只有字母的假选项，解析出来长这样：
+#       [('A','数量性'), ('B','A'), ('B','总体性'), ('D','B'), ...]
+#   AI 看到 "B. A" 这种选项，选项字母还会错位，多选必然翻车。
+#   现在只认容器选择器，字母从 span[data] 取，同一个字母只留第一条。
+JS_UTIL = r"""
+const _norm=s=>(s||'').replace(/\s+/g,'').toUpperCase();
+const _TRUE_RE=/^(对|正确|√|是|真|TRUE|T|Y|YES)/;
+const _FALSE_RE=/^(错|错误|×|X|否|假|FALSE|F|N|NO)/;
+function judgeValue(text){
+  const t=_norm(text).replace(/^[\s:：.、,，)）]+/,'');
+  if(!t) return '';
+  if(_TRUE_RE.test(t)) return '正确';
+  if(_FALSE_RE.test(t)) return '错误';
+  // 带选项字母的写法："A.对" / "B、错"
+  const m=t.match(/^[A-Z][\s:：.、．)）,，]+(.+)$/);
+  if(m){
+    if(_TRUE_RE.test(m[1])) return '正确';
+    if(_FALSE_RE.test(m[1])) return '错误';
+  }
+  return '';
+}
+const _TYPE_WORDS='单选题|多选题|判断题|不定项|多项选择|单项选择|填空题|简答题|论述题|名词解释|计算题|分析题|案例|配伍题|其他';
+const _ANCHOR=new RegExp('\\d{1,3}\\s*[.、．]\\s*[（(【]\\s*(?:'+_TYPE_WORDS+')');
+const _SECTION=new RegExp('[一二三四五六七八九十]{1,2}\\s*[.、．]\\s*[（(【]?\\s*(?:'+_TYPE_WORDS+')');
+const _HEADER_RE=/题量\s*[:：]\s*\d|满分\s*[:：]\s*\d|作答时间|作业暂时保存|智能分析/;
+function splitType(raw){
+  const s=(raw||'').replace(/\s+/g,' ').trim();
+  const m=s.match(/^[（(【]\s*([^）)】]{1,16})[)）】]\s*/);
+  if(m && new RegExp('('+_TYPE_WORDS+')').test(m[1])){
+    return {type:m[1].replace(/\s*[,，].*$/,'').trim(), bracket:m[1],
+            stem:s.slice(m[0].length).trim()};
+  }
+  return {type:'', bracket:'', stem:s};
+}
+function cleanStem(raw){
+  let s=(raw||'').replace(/\s+/g,' ').trim();
+  if(!s) return '';
+  const m=s.match(_ANCHOR);
+  let from=1;
+  if(m){
+    // 卷头（题量/满分/作答时间/一.填空题…）全在题目锚点之前，直接切掉
+    from=m[0].length;
+    if(m.index>0) s=s.slice(m.index);
+  }else if(_HEADER_RE.test(s)){
+    const n=s.match(/\d{1,3}\s*[.、．]/);
+    if(n && n.index>0){ s=s.slice(n.index); from=n[0].length; }
+  }
+  // 同一个容器里可能塞着整张卷子：截到下一题 / 下一大题之前
+  const g=new RegExp(_ANCHOR.source,'g');
+  g.lastIndex=from;
+  const nx=g.exec(s);
+  if(nx && nx.index>0) s=s.slice(0,nx.index);
+  const sg=new RegExp(_SECTION.source,'g');
+  sg.lastIndex=from;
+  const ns=sg.exec(s);
+  if(ns && ns.index>0) s=s.slice(0,ns.index);
+  s=s.replace(/^\s*\d{1,3}\s*[.、．]\s*/,'');
+  s=s.replace(/^[\s,，、.。:：;；]+/,'');
+  return s.trim();
+}
+function headerJunk(s){
+  const t=(s||'').replace(/\s+/g,'');
+  if(!t) return true;
+  if(/^[\d\s.、．,，]*$/.test(t)) return true;
+  return _HEADER_RE.test(t) && !/\d\s*[.、．]\s*[（(【]/.test(t);
+}
+function _letterOf(bg){
+  let l='';
+  try{
+    const sp=bg.querySelector('span[data]');
+    if(sp) l=sp.getAttribute('data')||'';
+  }catch(e){}
+  if(!l){ try{ l=bg.getAttribute('data')||''; }catch(e){} }
+  return String(l||'').trim().toUpperCase().replace(/[^A-Z]/g,'').slice(0,1);
+}
+function _textOf(bg){
+  let t=(bg.innerText||'').replace(/\s+/g,' ').trim();
+  const l=_letterOf(bg);
+  if(l && t.toUpperCase().indexOf(l)===0) t=t.slice(l.length);
+  t=t.replace(/^[\s、.．:：)）]+/,'').trim();
+  const m=t.match(/^([A-Za-z])\s*[、.．:：)）]\s*(.*)$/);
+  if(m) t=(m[2]||'').trim();
+  return t;
+}
+function optPairs(el){
+  const out=[], seen=Object.create(null);
+  const boxes=el.querySelectorAll('.answerBg, .answerBg2, .mark_letter li, .optionLi li');
+  for(let i=0;i<boxes.length;i++){
+    const bg=boxes[i];
+    let k=_letterOf(bg);
+    const v=_textOf(bg);
+    if(!v) continue;
+    if(!k || seen[k]){
+      if(k && seen[k]) continue;
+      for(let c=0;c<26;c++){ const L=String.fromCharCode(65+c); if(!seen[L]){ k=L; break; } }
+    }
+    if(!k || seen[k]) continue;
+    seen[k]=1;
+    out.push({k:k, v:v.slice(0,200)});
+  }
+  return out;
+}
+function stemOf(el){
+  const cands=[];
+  ['.Zy_TItle','.mark_name','.question-title','.stem','.TiMu_title'].forEach(sel=>{
+    try{ el.querySelectorAll(sel).forEach(n=>{ if(cands.indexOf(n)<0) cands.push(n); }); }catch(e){}
+  });
+  cands.push(el);
+  // 依次试：第一个「不是卷头」的候选才算题干
+  for(let i=0;i<cands.length;i++){
+    const st=splitType(cleanStem(cands[i].innerText||''));
+    if(st.stem && st.stem.length>=3 && !headerJunk(st.stem)) return st;
+  }
+  return {type:'', bracket:'', stem:''};
+}
+// 题干候选退化成整个容器时，选项文字会被一起吞进来：在第一个选项处截断
+function cutAtFirstOption(stem, opts){
+  if(!stem || !opts || !opts.length) return stem;
+  const v=opts[0].v;
+  if(!v) return stem;
+  const i=stem.indexOf(v);
+  return (i>6) ? stem.slice(0,i).trim() : stem;
+}
+"""
+
 # 找题目卡片：章节测验用 .TiMu，作业作答页用 .questionLi，两种都支持
-JS_WORK_PICK = """(()=>{
+JS_WORK_PICK = (
+    "(()=>{\n"
+    + JS_UTIL
+    + r"""
   let best=null, bestN=0, bestSel='';
   const CAND=['.TiMu','.questionLi','[class*=questionLi]'];
   function score(doc){
@@ -210,23 +345,37 @@ JS_WORK_PICK = """(()=>{
     }catch(e){}
   }
   walk(document,0);
-  if(!best || !bestSel) return JSON.stringify({n:0});
-  const out={n:bestN, sel:bestSel, title:'', items:[]};
-  const tt=best.querySelector('.Zy_TItle') || best.querySelector('.mark_name');
-  out.title=(tt&&tt.innerText||'').slice(0,120);
+  if(!best || !bestSel) return JSON.stringify({n:0, items:[], dropped:0});
+  const out={n:0, sel:bestSel, title:'', items:[], dropped:0};
+  const tt=best.querySelector('.Zy_TItle');
+  out.title=((tt&&tt.innerText)||'').replace(/\s+/g,' ').slice(0,120);
+
   [...best.querySelectorAll(bestSel)].slice(0,80).forEach(el=>{
-    const q={id: el.getAttribute('data')||el.getAttribute('questionid')||el.getAttribute('data-questionid')||'', type:'', stem:'', opts:[], imgs:[], rect:null};
-    const title=el.querySelector('.Zy_TItle') || el.querySelector('.mark_name') || el;
-    const raw=(title.innerText||'').replace(/\\s+/g,' ').trim();
-    const m=raw.match(/【(.{1,8})】/) || raw.match(/\\((.{1,6}题)/);
-    q.type=m?m[1]:'';
-    const sm=raw.match(/[（(]\\s*\\d+(?:\\.\\d+)?\\s*分\\s*[)）]/);
-    q.score=sm?parseFloat(sm[0].replace(/[^0-9.]/g,'')):0;
-    q.stem=raw.replace(/^\\d+\\s*/,'').slice(0,1200);
-    el.querySelectorAll('.answerBg,[class*=option],[class*=Option],.mark_letter li').forEach(o=>{
-      const t=(o.innerText||'').replace(/\\s+/g,' ').trim();
-      if(t) q.opts.push(t.slice(0,200));
-    });
+    const st=stemOf(el);
+    const opts=optPairs(el);
+    const stem=cutAtFirstOption(st.stem, opts);
+
+    // 题干为空 / 只剩卷头：这一条是版面容器或成绩栏，拿去答题只会瞎填
+    if(!stem || headerJunk(stem)){ out.dropped++; return; }
+
+    const q={id:'', type:st.type, stem:stem.slice(0,1200), opts:opts,
+             imgs:[], rect:null, score:0};
+    q.id=el.getAttribute('data')||el.getAttribute('questionid')
+         ||el.getAttribute('data-questionid')||'';
+    const raw=((el.querySelector('.Zy_TItle')||el).innerText||'').replace(/\s+/g,' ');
+    // 题型和分值优先从「(单选题, 20分)」这个括号里取，取不到才退到全文正则
+    let bracket=st.bracket||'';
+    if(!bracket){
+      const bm=raw.match(/[（(【]\s*([^）)】]{1,16})[)）】]/);
+      if(bm) bracket=bm[1];
+    }
+    if(!q.type && bracket){
+      const tm=bracket.match(new RegExp('('+_TYPE_WORDS+')'));
+      if(tm) q.type=tm[1];
+    }
+    const sm=bracket.match(/(\d+(?:\.\d+)?)\s*分/);
+    if(sm) q.score=parseFloat(sm[1])||0;
+
     el.querySelectorAll('img').forEach(im=>{
       const src=im.currentSrc||im.src||'';
       if(src) q.imgs.push({src:src.slice(0,300), w:im.naturalWidth||0, h:im.naturalHeight||0});
@@ -236,8 +385,109 @@ JS_WORK_PICK = """(()=>{
                                w:Math.round(r.width), h:Math.round(r.height)};
     out.items.push(q);
   });
+  out.n=out.items.length;
   return JSON.stringify(out);
 })()"""
+)
+
+# 填答案：选择题点选项、判断题按「正确/错误 ↔ 对/错/√/×」比对。
+# 判断题页面的 input#answer{qid} 存的是选项字母（A/B），不是「正确」两个字，
+# 所以这类题只校验「确实点中了某个选项」，不能拿 want 去比 input。
+JS_FILL = (
+    "(()=>{\n"
+    + JS_UTIL
+    + r"""
+  const pairs=__PAIRS__;
+  const details=[];
+  let filled=0;
+
+  function boxesOf(q){
+    let b=Array.from(q.querySelectorAll('.answerBg, .answerBg2'));
+    if(!b.length) b=Array.from(q.querySelectorAll('.mark_letter li, .optionLi li'));
+    return b;
+  }
+
+  pairs.forEach(p=>{
+    const qid=String(p.qid);
+    const letters=(p.letters||[]).map(x=>String(x).toUpperCase());
+    const want=letters.slice().sort().join('');
+    const match=(p.match||'').toString();
+    const wantJudge=judgeValue(match);
+    const q=document.getElementById('question'+qid)
+           || document.querySelector('.questionLi[data="'+qid+'"]')
+           || document.querySelector('.TiMu[data="'+qid+'"]')
+           || document.querySelector('[data="'+qid+'"]');
+    if(!q){ details.push({qid:qid, ok:false, reason:'题目节点没找到'}); return; }
+
+    function clickOnce(){
+      let n=0;
+      boxesOf(q).forEach(bg=>{
+        const L=_letterOf(bg);
+        const T=_textOf(bg);
+        let hit=false;
+        if(letters.length>0) hit = !!L && letters.indexOf(L)>=0;
+        else if(wantJudge) hit = judgeValue(T)===wantJudge;
+        else if(match) hit = T.replace(/\s+/g,'').indexOf(match.replace(/\s+/g,''))>=0;
+        if(hit){ try{ bg.click(); n++; }catch(e){} }
+      });
+      return n;
+    }
+
+    function readInp(){
+      const el=document.getElementById('answer'+qid);
+      return el?_norm(el.value):'';
+    }
+    function same(){
+      const a=readInp().split('').sort().join('');
+      const b=want.split('').sort().join('');
+      return !!b && a===b;
+    }
+
+    // 草稿里可能已经有答案：input 一旦就等于目标，别再点——
+    // 多选是复选框，重复点会把已选中的取消掉。
+    const pre=readInp();
+    const preOk=!!want && pre.split('').sort().join('')===want.split('').sort().join('');
+    let clicked=preOk ? 0 : clickOnce();
+
+    // 判断/文本匹配型：点中即算成功
+    if(letters.length===0){
+      const ok=clicked>0;
+      if(ok) filled++;
+      const el=document.getElementById('answer'+qid);
+      details.push({qid:qid, ok:ok, clicked:clicked, mode:wantJudge?'judge':'text',
+                    value: el?el.value:null, want: wantJudge||match});
+      return;
+    }
+
+    // 点完必须回读 input：只点不校验会提交空卷
+    if(clicked>0 && !same()){
+      try{ clicked+=clickOnce(); }catch(e){}
+    }
+
+    // 还不行就直接写 input 兜底（提交读的就是这个值）
+    let forced=false;
+    if(!same()){
+      const el=document.getElementById('answer'+qid);
+      if(el){
+        try{
+          el.value=want;
+          el.setAttribute('value',want);
+          el.dispatchEvent(new Event('input',{bubbles:true}));
+          el.dispatchEvent(new Event('change',{bubbles:true}));
+          forced=true;
+        }catch(e){}
+      }
+    }
+
+    const ok = want ? same() : (clicked>0);
+    if(ok) filled++;
+    const el2=document.getElementById('answer'+qid);
+    details.push({qid:qid, ok:ok, clicked:clicked, forced:forced,
+                  value: el2?el2.value:null, want: want});
+  });
+  return JSON.stringify({filled:filled, details:details});
+})()"""
+)
 
 
 @dataclass
@@ -603,47 +853,6 @@ class VideoPlayer:
             if "doHomeWorkNew" in u or ("work/task" in u and "workId=" in u):
                 return u
         return ""
-        tree = self._call("Page.getFrameTree", {}, 8).get("result", {}).get("frameTree", {})
-        frames: list[dict[str, Any]] = []
-
-        def collect(node: dict[str, Any]) -> None:
-            frames.append(node.get("frame", {}))
-            for ch in node.get("childFrames", []) or []:
-                collect(ch)
-
-        if tree:
-            collect(tree)
-
-        for fr in frames:
-            fid = fr.get("id")
-            url = fr.get("url", "") or ""
-            if not fid:
-                continue
-            if url_keyword and url_keyword not in url:
-                continue
-            ctx = self._call("Page.createIsolatedWorld", {"frameId": fid, "grantUniveralAccess": True}, 6)
-            ctx_id = ctx.get("result", {}).get("executionContextId")
-            if not ctx_id:
-                continue
-            if keyword:
-                probe = self._call(
-                    "Runtime.evaluate",
-                    {"contextId": ctx_id, "expression": "document.body?document.body.innerText.slice(0,3000):''",
-                     "returnByValue": True},
-                    8,
-                )
-                txt = str(probe.get("result", {}).get("result", {}).get("value") or "")
-                if keyword not in txt:
-                    continue
-            r = self._call(
-                "Runtime.evaluate",
-                {"contextId": ctx_id, "expression": expr, "returnByValue": True, "awaitPromise": True},
-                15,
-            )
-            val = r.get("result", {}).get("result", {}).get("value")
-            if val is not None:
-                return str(val)
-        return ""
 
     # ------------------------------------------------------------------ 播放 ----
     def play(
@@ -683,7 +892,10 @@ class VideoPlayer:
                 break
         if not found:
             bar.clear()
-            res.note = "页面里没找到 video（可能本节没有视频任务点或加载超时）"
+            if self.page_blocked():
+                res.note = "页面被风控拦到验证页（需要先过验证码）"
+            else:
+                res.note = "页面里没找到 video（可能本节没有视频任务点或加载超时）"
             log.warning(res.note)
             return res
 
@@ -691,17 +903,23 @@ class VideoPlayer:
         #    deadline 只在「完全没进展」时推进：有进展就续命，防止降速后误判超时
         idle_grace = max(180.0, (res.total or 600) / max(1.0, rate) * 0.6 + 120)
         deadline = time.time() + idle_grace
+        # [video] idle_timeout：连续这么久一点进度都没有就放弃，别一直挂着
+        idle_limit = max(60.0, float(self.vcfg.idle_timeout or 240))
+        last_progress = time.time()
         last_t = 0.0
         stalled = 0
         reloads = 0
         current_rate = rate
         while time.time() < deadline:
+            if time.time() - last_progress > idle_limit:
+                res.note = f"连续 {idle_limit:.0f}s 没有任何进度，放弃（[video] idle_timeout）"
+                break
             state = self._read(play=True, rate=current_rate, target=object_id)
             vids = self._parse(state)
             if not vids:
                 stalled += 1
                 # 双路并发时播放器偶尔销毁重建 video 元素，先等它回来
-                if stalled in (3, 8):
+                if stalled in (3, 8, 14):
                     log.debug("第 %d 次没找到 video，重新导航并等待", stalled)
                     try:
                         self._navigate(study_url)
@@ -713,10 +931,13 @@ class VideoPlayer:
                         if self._parse(self._read(play=True, rate=current_rate)):
                             stalled = 0
                             break
+                    if stalled and self.page_blocked():
+                        res.note = "页面被风控拦到验证页（需要先过验证码）"
+                        break
                     continue
                 time.sleep(3)
-                if stalled > 14:
-                    res.note = "video 元素消失（重试 14 次仍无）"
+                if stalled > 20:
+                    res.note = "video 元素消失（重试 20 次仍无）"
                     break
                 continue
 
@@ -738,6 +959,7 @@ class VideoPlayer:
             else:
                 stalled = 0
                 last_t = mx
+                last_progress = time.time()
                 # 有进展就重置空闲计时，慢一点也让它跑完
                 deadline = time.time() + idle_grace
 
@@ -824,34 +1046,7 @@ class VideoPlayer:
         """
         if not pairs:
             return {"filled": 0, "details": []}
-        js = """(()=>{
-          const pairs=__PAIRS__;
-          const details=[];
-          let filled=0;
-          pairs.forEach(p=>{
-            const qid=String(p.qid), letters=(p.letters||[]).map(x=>String(x).toUpperCase());
-            const match=(p.match||'').toString();
-            const q=document.getElementById('question'+qid)
-                   || document.querySelector('.questionLi[data="'+qid+'"]')
-                   || document.querySelector('[data="'+qid+'"]');
-            if(!q){ details.push({qid:qid, ok:false, reason:'题目节点没找到'}); return; }
-            let clicked=0;
-            q.querySelectorAll('.answerBg').forEach(bg=>{
-              const sp=bg.querySelector('span[data]');
-              const letter=sp?(sp.getAttribute('data')||'').trim().toUpperCase():'';
-              const text=(bg.innerText||'').replace(/\\s+/g,' ').trim();
-              const hitLetter = letters.length>0 && letters.includes(letter);
-              const hitText = letters.length===0 && match && text.includes(match);
-              if(hitLetter || hitText){ try{ bg.click(); clicked++; }catch(e){} }
-            });
-            const inp=document.getElementById('answer'+qid);
-            if(clicked>0) filled++;
-            details.push({qid:qid, ok:clicked>0, clicked:clicked,
-                          value: inp?inp.value:null, want: letters.join('')});
-          });
-          return JSON.stringify({filled:filled, details:details});
-        })()"""
-        js = js.replace("__PAIRS__", json.dumps(pairs, ensure_ascii=False))
+        js = JS_FILL.replace("__PAIRS__", json.dumps(pairs, ensure_ascii=False))
         raw = self.eval_in_ctx(ctx, js, 25) if ctx else self._eval(js, 25)
         try:
             out = json.loads(raw) if raw else {"filled": 0, "details": []}
@@ -1085,6 +1280,19 @@ class VideoPlayer:
     def page_text(self, limit: int = 300) -> str:
         raw = self._eval("(document.body?document.body.innerText:'').replace(/\\s+/g,' ').slice(0,%d)" % limit, 12)
         return str(raw or "")
+
+    def page_blocked(self) -> bool:
+        """当前页面是不是风控/验证页（区别「真没视频」和「被拦住」）。
+
+        这两种情况的处理完全不同：没视频要跳过，被拦要过验证码。
+        以前一律报「没找到 video」，日志会把风控误读成课程没视频。
+        """
+        txt = self.page_text(800)
+        return any(
+            k in txt
+            for k in ("验证码", "安全验证", "操作异常", "请完成验证", "antispider", "滑动验证")
+        )
+
     def list_homeworks(self, course_entry_url: str) -> list[dict[str, Any]]:
         """打开课程主页 → 点「作业」→ 从 work/list iframe 里提取作业条目。"""
         log.info("打开作业板块…")

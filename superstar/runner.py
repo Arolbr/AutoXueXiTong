@@ -34,7 +34,9 @@ class CourseReport:
     audio_done: int = 0
     quiz_done: int = 0
     quiz_submitted: int = 0
+    homework_total: int = 0
     homework_submitted: int = 0
+    homework_saved: int = 0
     failed: list[str] = field(default_factory=list)
     elapsed: float = 0.0
 
@@ -49,7 +51,9 @@ class CourseReport:
                     self.audio_done += 1
                 elif st.kind == "quiz":
                     self.quiz_done += 1
-            if st.kind == "quiz" and st.ok and "提交成功" in st.note:
+            # 只认结构化字段。旧实现靠 note 里有没有「提交成功」四个字，
+            # 浏览器链路的 note 写的是「提交=True」，所以永远统计成 0。
+            if st.kind == "quiz" and st.submitted:
                 self.quiz_submitted += 1
             if not st.ok and not st.skipped:
                 self.failed.append(f"{res.chapter.title} / {st.title}: {st.note}")
@@ -263,11 +267,16 @@ class Runner:
         if not items:
             log.info("课程《%s》没有独立作业", course.title)
             return
+        rep.homework_total += len(items)
         for item in items:
             try:
                 res = hw_mod.run_homework_browser(player, self.ai, self.cfg, course, item)
-                if res.accepted > 0:
-                    rep.homework_submitted += 0  # 只出草稿，不自动交
+                if res.submitted:
+                    rep.homework_submitted += 1
+                elif res.saved:
+                    rep.homework_saved += 1
+                if res.already:
+                    log.info("作业《%s》之前已提交，未计入本次提交数", item.title)
             except RedirectionToLogin:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -304,9 +313,13 @@ class Runner:
                 "chapters_done": self.report.total("chapters_done"),
                 "video_done": self.report.total("video_done"),
                 "doc_done": self.report.total("doc_done"),
+                "audio_done": self.report.total("audio_done"),
                 "quiz_done": self.report.total("quiz_done"),
                 "quiz_submitted": self.report.total("quiz_submitted"),
+                "homework_total": self.report.total("homework_total"),
                 "homework_submitted": self.report.total("homework_submitted"),
+                "homework_saved": self.report.total("homework_saved"),
+                "failed": sum(len(c.failed) for c in self.report.courses),
             },
             "courses": [asdict(c) for c in self.report.courses],
         }
@@ -316,22 +329,26 @@ class Runner:
     def _print_report(self) -> None:
         console().print()
         table = Table(title="运行汇总", show_lines=False)
-        table.add_column("课程", style="cyan", max_width=28)
+        table.add_column("课程", style="cyan", max_width=24)
         table.add_column("章节", justify="right")
         table.add_column("视频", justify="right")
         table.add_column("文档", justify="right")
         table.add_column("测验", justify="right")
-        table.add_column("作业", justify="right")
+        table.add_column("测验提交", justify="right")
+        table.add_column("作业提交", justify="right")
+        table.add_column("作业草稿", justify="right")
         table.add_column("失败", justify="right", style="red")
         table.add_column("用时", justify="right")
         for c in self.report.courses:
             table.add_row(
-                c.title[:28],
+                c.title[:24],
                 f"{c.chapters_done}/{c.chapters_total}",
                 str(c.video_done),
                 str(c.doc_done),
                 str(c.quiz_done),
-                str(c.homework_submitted),
+                str(c.quiz_submitted),
+                f"{c.homework_submitted}/{c.homework_total}" if c.homework_total else "-",
+                str(c.homework_saved),
                 str(len(c.failed)),
                 f"{c.elapsed:.0f}s",
             )
