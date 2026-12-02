@@ -144,9 +144,9 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                 if pre.status_code in (301, 302) and "antispider" in loc:
                     log.warning("study 页被风控拦截（antispider），先解验证码: %s", job.title[:24])
                     if not _solve_captcha(api, url):
-                        st.ok = False
-                        st.note = "风控验证码未通过，跳过本任务点"
-                        return st
+                        raise CaptchaBlocked(
+                            "验证码未通过（验证码图接口可能已不给图），账号疑似被风控"
+                        )
                     time.sleep(1.5)
                     log.info("验证码已过，重新加载 study 页")
             except Exception as exc:  # noqa: BLE001
@@ -205,9 +205,12 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                 ):
                     blocked_retried = True
                     log.warning("播放页命中风控，先解验证码再重播: %s", job.title[:24])
-                    if _solve_captcha(api, url):
-                        time.sleep(2)
-                        res = _play_once(rate, start_over=True)
+                    if not _solve_captcha(api, url):
+                        raise CaptchaBlocked(
+                            "播放页命中风控且验证码未通过，账号疑似被风控"
+                        )
+                    time.sleep(2)
+                    res = _play_once(rate, start_over=True)
                 last_res = res
                 passed_now, played_now = api.video_state(course, chapter, job)
                 if not passed_now:
@@ -445,6 +448,8 @@ def run_chapter(api: ChaoxingAPI, ai: AIAnswerer, cfg: Config, course: Course, c
     for job in jobs:
         try:
             st = handle_job(api, ai, cfg, course, chapter, job)
+        except CaptchaBlocked:
+            raise            # 风控要往上抛，让整轮停下来，而不是当成单点失败继续撞
         except Exception as exc:  # noqa: BLE001
             st = TaskStat(kind=job.kind, title=job.title, note=f"异常: {exc}")
             log.warning("任务点《%s》异常: %s", job.title[:30], exc)

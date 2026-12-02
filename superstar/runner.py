@@ -15,6 +15,7 @@ from .ai import AIAnswerer
 from .api import ChaoxingAPI, Chapter, Course
 from .config import Config
 from .course import select_courses
+from .api import CaptchaBlocked  # 风控要停整轮
 from .http import ChaoxingSession, RedirectionToLogin
 from .logger import console, get
 from .login import ensure_login
@@ -123,6 +124,11 @@ class Runner:
             console().rule(f"[bold]课程 {idx}/{len(courses)}：{course.title}[/bold]")
             try:
                 self.run_course(course)
+            except CaptchaBlocked as exc:
+                log.error("⛔ 账号被风控：%s", exc)
+                log.error("   已停止本次运行（继续跑只会把风控评分刷得更高）")
+                log.error("   建议：休息 30~60 分钟、或换网络/换设备后再跑；也可先在网页上手动过一次验证码")
+                break
             except RedirectionToLogin:
                 log.warning("cookie 失效，重新登录后重试本课程")
                 ensure_login(self.session, self.cfg, force=True)
@@ -193,7 +199,7 @@ class Runner:
                     chapter = futs[fut]
                     try:
                         res = fut.result()
-                    except RedirectionToLogin:
+                    except (RedirectionToLogin, CaptchaBlocked):
                         raise
                     except Exception as exc:  # noqa: BLE001
                         log.error("章节《%s》失败: %s", chapter.title, exc)
@@ -207,7 +213,7 @@ class Runner:
         if self.cfg.task.do_homework and (not self.only or "homework" in self.only):
             try:
                 self.run_homeworks(course, rep)
-            except RedirectionToLogin:
+            except (RedirectionToLogin, CaptchaBlocked):
                 raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("作业处理失败: %s", exc)
@@ -231,7 +237,7 @@ class Runner:
             rep.merge(res)
             if res.done > 0:
                 rep.chapters_done += 1
-        except RedirectionToLogin:
+        except (RedirectionToLogin, CaptchaBlocked):
             raise
         except Exception as exc:  # noqa: BLE001
             log.error("章节《%s》失败: %s", chapter.title, exc)
@@ -277,7 +283,7 @@ class Runner:
                     rep.homework_saved += 1
                 if res.already:
                     log.info("作业《%s》之前已提交，未计入本次提交数", item.title)
-            except RedirectionToLogin:
+            except (RedirectionToLogin, CaptchaBlocked):
                 raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("作业《%s》异常: %s", item.title, exc)

@@ -234,11 +234,23 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
     返回 True 表示服务端接受了这次验证码（调用方仍需复查接口是否真的放行）。
     """
     # ---------- 阶段一：自动识别重试 ----------
+    fetch_fail = 0
     for rnd in range(1, max_auto + 1):
         img = _fetch_image(session, referer, tries=1)
         if not img:
-            time.sleep(1.5)
+            fetch_fail += 1
+            # 连图都拿不到，说明这个会话已经被挡在验证码接口外面了：
+            # 继续撞只会把风控评分刷得更高，直接停。
+            if fetch_fail >= 3:
+                log.error(
+                    "连续 %d 次拿不到验证码图片（接口不给图），疑似已被临时封禁；"
+                    "本次不再重试，建议休息 30~60 分钟或换网络后重跑",
+                    fetch_fail,
+                )
+                return False
+            time.sleep(2.0)
             continue
+        fetch_fail = 0
         code = recognize(img)
         if not code:
             log.warning("验证码识别失败（第 %d/%d 次）", rnd, max_auto)
@@ -273,8 +285,11 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
         prompts += 1
         img = _fetch_image(session, referer)
         if not img:
-            log.warning("第 %d 张验证码图没抓到，稍后重试", prompts)
-            time.sleep(1.5)
+            log.warning("第 %d 张验证码图没抓到（接口不给图）", prompts)
+            if prompts >= 3:
+                log.error("验证码图接口持续不可用，已停止（休息一会儿再重跑）")
+                return False
+            time.sleep(2.0)
             continue
         p = _save_and_open(img)
         code, timed_out = _prompt_manual(p, prompts, MANUAL_TIMEOUT)
