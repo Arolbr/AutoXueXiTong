@@ -53,3 +53,6 @@ data/_dbg.js
 
 # data/dump 里混着从上游项目拷来的参考实现，这几个要留在库里
 !data/dump/upstream_*.py
+
+# 不想进库的奇奇怪怪的脚本文件
+download.bat

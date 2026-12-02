@@ -224,13 +224,20 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                     st.note = res.note
                     return st
 
-                # 服务端已经记满 100% 却还不认：不是「没播完」，再播也白烧时间，
-                # 而且反复重播最容易触发风控。直接停手，把原因写清楚。
+                # 服务端已经记满 100% 却还不认。
+                # 实测（1.8）这种情况用「1x 从 0 真播一遍」是能过的，
+                # 所以先让阶梯继续降到 1x 再试一次；已经用 1x 真播过还不认才停手。
                 dur_ms = int(round((total or 0) * 1000))
                 if dur_ms and played_now >= dur_ms - 2000:
+                    if rate > 1.0:
+                        log.info(
+                            "服务端已记满 %d/%ds 但未通过，降到 1x 从 0 真播一次: %s",
+                            played_now // 1000, total, job.title[:24],
+                        )
+                        continue
                     stop_reason = (
-                        f"服务端已记录 {played_now / 1000:.0f}/{total:.0f}s（满进度）却仍未通过，"
-                        "疑似被人脸核验/异常标记卡住，已停止重播"
+                        f"服务端已记录 {played_now / 1000:.0f}/{total:.0f}s（满进度）、"
+                        "且已用 1x 真播仍未通过，疑似人脸核验/异常标记，已停止"
                     )
                     log.warning("视频任务点 %s：%s", job.title[:30], stop_reason)
                     break
@@ -469,7 +476,9 @@ def run_chapter(api: ChaoxingAPI, ai: AIAnswerer, cfg: Config, course: Course, c
             player = get_player(cfg, api)
             quiz_url = player.find_quiz_url(api.study_url(course, chapter))
         except Exception as exc:  # noqa: BLE001
-            log.debug("探测章节测验失败: %s", exc)
+            # 这里别用 debug：方法缺失/接口变化会让「章节测验」被静默跳过，
+            # 用户只看到任务点永远差一个。至少要能在日志里看见。
+            log.warning("探测章节测验失败（本章可能漏掉章节测验）: %s", exc)
         if quiz_url:
             m = re.search(r"workId=(\d+)", quiz_url)
             wid = m.group(1) if m else ""

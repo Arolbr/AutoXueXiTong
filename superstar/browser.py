@@ -1222,6 +1222,44 @@ class VideoPlayer:
         log.warning("页面验证码 %s 未被接受", clean)
         return False
 
+    def find_quiz_url(self, study_url: str, max_tabs: int = 6) -> str:
+        """在章节页里翻卡片页（c1/c2/…），找出章节测验的 doHomeWorkNew 地址。
+
+        为什么要翻页：一个知识点的卡片分好几页，视频在第一页，
+        章节测验常常在第二页，而 `knowledge/cards` 的 mArg 里只给当前页的附件，
+        所以光看接口永远发现不了它。
+        """
+        try:
+            self._navigate(study_url)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("打开章节页失败: %s", exc)
+            return ""
+        time.sleep(12)
+        self.inline_captcha()
+        self.dismiss_overlays()
+
+        url = self.chapter_quiz_url()
+        if url:
+            log.debug("首屏就有测验: %s", url[:80])
+            return url
+        for idx in range(1, max_tabs + 1):
+            clicked = self._eval(
+                "(()=>{const e=document.querySelector('.c%d');"
+                "if(!e) return '0'; try{ e.click(); return '1'; }catch(x){ return '0'; }})()" % idx,
+                8,
+            )
+            if str(clicked).strip() != "1":
+                continue
+            time.sleep(4)
+            self.dismiss_overlays()
+            url = self.chapter_quiz_url()
+            log.debug("点 .c%d 后 quiz=%r", idx, (url or "")[:80])
+            if url:
+                log.info("第 %d 页发现章节测验", idx)
+                return url
+        log.debug("翻了 %d 页都没找到测验", max_tabs)
+        return ""
+
     def dismiss_overlays(self) -> int:
         """点掉「继续学习 / 去学习 / 我知道了」这类挡在前面的弹窗。
 
