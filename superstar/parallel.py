@@ -379,7 +379,8 @@ class LaneRunner:
                 from . import ui
                 from .logger import use_dashboard
 
-                ui.set_course(f"{course.title}  [{course.key}]")
+                ui.set_course(f"{course.title}  [{course.key}]",
+                              user=str(getattr(self.api.s, "user_name", "") or ""))
                 use_dashboard()
                 dash = ui.Dashboard()
                 dash.start()
@@ -445,13 +446,13 @@ class LaneRunner:
                 except Exception:  # noqa: BLE001
                     pass
                 self.api.s.human_sleep()
+        except KeyboardInterrupt:
+            # Ctrl+C：先停调度，让队列立刻收尾；工作线程是 daemon，最多等 3 秒就放弃
+            self.stop.set()
+            log.warning("收到 Ctrl+C，正在停止并行泳道…")
+            raise
         finally:
-            for q in (self.q_video, self.q_doc, self.q_quiz, self.q_hw):
-                q.put(None)
-            for t in threads:
-                t.join()
-            self.pool.close()
-            log.info("并行泳道已收工")
+            # 先把仪表盘关掉：否则终端还停在备用屏幕上，Ctrl+C 后什么都看不到
             if dash is not None:
                 dash.stop()
                 try:
@@ -460,6 +461,12 @@ class LaneRunner:
                     restore_console()
                 except Exception:  # noqa: BLE001
                     pass
+            for q in (self.q_video, self.q_doc, self.q_quiz, self.q_hw):
+                q.put(None)
+            for t in threads:
+                t.join(timeout=3)      # 工作线程是 daemon，最多等 3 秒
+            self.pool.close()
+            log.info("并行泳道已收工")
 
         # ---- 汇总到课程报告 ----
         for key, stats in list(self.stats.items()):

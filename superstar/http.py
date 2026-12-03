@@ -29,6 +29,7 @@ class RedirectionToLogin(Exception):
 class ChaoxingSession:
     def __init__(self, cfg: Config):
         self.cfg = cfg
+        self.user_name = ""      # 登录后填入（界面标题用）
         self.s = requests.Session()
         self.s.headers.update(
             {

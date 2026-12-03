@@ -20,6 +20,15 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from . import version_label as _version_label
+
+
+def _version() -> str:
+    try:
+        return _version_label()
+    except Exception:  # noqa: BLE001
+        return ""
+
 LANES = (("video", "视频"), ("doc", "文档"), ("quiz", "章节测验"), ("hw", "作业"))
 LOG_LINES = 14
 
@@ -34,6 +43,7 @@ class State:
         self.logs: deque[str] = deque(maxlen=500)
         self.active = False
         self.course = ""
+        self.user = ""
         self.queues: dict[str, object] = {}
         self.chapter_done = 0
         self.chapter_total = 0
@@ -66,9 +76,11 @@ def pending(lane: str) -> int:
         return 0
 
 
-def set_course(title: str) -> None:
+def set_course(title: str, user: str = "") -> None:
     with STATE.lock:
         STATE.course = title
+        if user:
+            STATE.user = user
 
 
 def update(lane: str, **kw) -> None:
@@ -150,8 +162,9 @@ class Dashboard:
         layout = Layout()
         layout.split_column(
             Layout(Panel(grid, title=(
-                f"课程：{course}   章节 {done}/{total}" if course else "并行泳道"
-            ), border_style="cyan"), size=8),
+                (f"{STATE.user}  " if STATE.user else "")
+                + f"课程：{course}  章节 {done}/{total}  {_version()}"
+            ) if course else "并行泳道", border_style="cyan"), size=8),
             Layout(Panel(Text(logs, style="grey70"), title="日志", border_style="grey37")),
         )
         return layout

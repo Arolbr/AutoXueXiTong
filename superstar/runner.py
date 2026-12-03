@@ -107,7 +107,9 @@ class Runner:
             f"模式: {'演练(不提交)' if self.cfg.runtime.dry_run else '真实执行'}  并发: {self.cfg.network.concurrency}",
         ]
         console().print()
-        console().rule("[bold cyan]SuperStar 学习通自动化[/bold cyan]")
+        from . import version_label
+
+        console().rule(f"[bold cyan]SuperStar 学习通自动化[/bold cyan]  {version_label()}")
         for b in banner:
             console().print(f"  {b}")
         console().rule()
@@ -124,7 +126,7 @@ class Runner:
 
         for idx, course in enumerate(courses, 1):
             console().print()
-            console().rule(f"[bold]课程 {idx}/{len(courses)}：{course.title}[/bold]")
+            console().rule(f"[bold]课程 {idx}/{len(courses)}：{course.title}[/bold]  {version_label()}")
             try:
                 self.run_course(course)
             except CaptchaBlocked as exc:

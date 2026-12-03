@@ -219,6 +219,7 @@ class Login:
             if info:
                 self.result.update(info)
                 name = info.get("name") or info.get("nick") or info.get("uname") or "未知"
+                self.s.user_name = str(name)
                 console().print(f"[green]✔ 已登录[/green]  用户: [bold]{name}[/bold]  (uid={self.s.uid})")
             else:
                 console().print(f"[green]✔ 已登录[/green]  uid={self.s.uid}")
