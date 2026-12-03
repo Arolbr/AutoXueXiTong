@@ -127,6 +127,7 @@ class LaneRunner:
         self.only = only or set()
         self.pool = TabPool(cfg, api)
 
+        self.q_video: queue.Queue = queue.Queue()
         self.q_doc: queue.Queue = queue.Queue()
         self.q_quiz: queue.Queue = queue.Queue()
         self.q_hw: queue.Queue = queue.Queue()
@@ -309,48 +310,32 @@ class LaneRunner:
             self.pool.activate_video()
             self.api.s.human_sleep()
 
-    # ------------------------------------------------------------------ 主流程 ----
-    def run(self, course: Course, pending: list[Chapter], rep: Any, deadline: float | None = None) -> None:
-        threads = [
-            threading.Thread(target=self._document_lane, name="lane-doc", daemon=True),
-            threading.Thread(target=self._quiz_lane, name="lane-quiz", daemon=True),
-            threading.Thread(target=self._homework_lane, name="lane-hw", daemon=True),
-        ]
-        dash = None
-        if getattr(self.cfg.runtime, "color", True):
-            try:
-                from . import ui
-                from .logger import use_dashboard
+    # ------------------------------------------------------------------ 扫描 ----
+    def _scanner(self, course: Course, pending: list[Chapter], rep: Any, deadline: float | None) -> None:
+        """独立扫描线程：把所有章节的任务点一次性铺进各自的队列。
 
-                ui.set_course(f"{course.title}  [{course.key}]")
-                use_dashboard()
-                dash = ui.Dashboard()
-                dash.start()
-            except Exception as exc:  # noqa: BLE001
-                log.debug("仪表盘启动失败，退回普通输出: %s", exc)
-                dash = None
-
-        for t in threads:
-            t.start()
-        log.info("并行泳道已启动：视频(主) / 文档 / 章测 / 作业（1 个浏览器，多标签页）")
-
-        if self.cfg.task.do_homework and (not self.only or "homework" in self.only):
-            self.q_hw.put(course)
-
+        以前扫描和播放绑在一起（主线程走到第 N 章才喂第 N 章的任务），
+        导致其它泳道把手上活干完就只能等视频——完全没有并行意义。
+        现在扫描器一路往后扫，视频泳道只从 q_video 取活，文档/章测可以跑到前面去。
+        """
         try:
-            for ch in pending:
+            for i, ch in enumerate(pending):
                 if self.stop.is_set():
                     break
                 if deadline and time.time() > deadline:
-                    rep.failed.append(f"时间上限中断于《{ch.title}》")
+                    with self.lock:
+                        rep.failed.append(f"时间上限中断于《{ch.title}》")
+                    self.stop.set()
                     break
                 try:
                     jobs = self.api.get_jobs(course, ch)
-                except CaptchaBlocked:
-                    raise
+                except CaptchaBlocked as exc:
+                    self._block(f"任务点扫描触发风控: {exc}")
+                    break
                 except Exception as exc:  # noqa: BLE001
+                    with self.lock:
+                        rep.failed.append(f"{ch.title}: 任务点拉取失败 {exc}")
                     log.warning("章节《%s》任务点拉取失败: %s", ch.title[:20], exc)
-                    rep.failed.append(f"{ch.title}: 任务点拉取失败 {exc}")
                     continue
 
                 doc_ok = (not self.only) or bool(self.only & {"document", "audio", "doc"})
@@ -374,35 +359,94 @@ class LaneRunner:
                             self._record(ch, TaskStat(kind="video", title=job.title, ok=True,
                                                       skipped=True, note="已完成，跳过"))
                             continue
-                        if self.stop.is_set():
-                            break
-                        try:
-                            from . import ui
+                        self.q_video.put((course, ch, job))
 
-                            ui.task_start("video", job.title)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        try:
-                            player = self.pool.tab("video")
-                            player.activate()
-                            st = play_video(self.api, self.cfg, course, ch, job, player=player,
-                                            focus_lock=self.pool.focus)
-                        except CaptchaBlocked as exc:
-                            self._block(f"视频任务点触发风控: {exc}")
-                            break
-                        except Exception as exc:  # noqa: BLE001
-                            st = TaskStat(kind="video", title=job.title, note=f"异常: {exc}")
-                            log.warning("视频《%s》异常: %s", job.title[:24], exc)
-                        self._record(ch, st)
-                        try:
-                            from . import ui
+                try:
+                    from . import ui
 
-                            ui.task_done("video", st.ok, st.note)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        self.api.s.human_sleep()
+                    ui.set_chapters(i + 1, len(pending))
+                except Exception:  # noqa: BLE001
+                    pass
+                self.api.s.human_sleep()
         finally:
-            for q in (self.q_doc, self.q_quiz, self.q_hw):
+            self.q_video.put(None)
+
+    # ------------------------------------------------------------------ 主流程 ----
+    def run(self, course: Course, pending: list[Chapter], rep: Any, deadline: float | None = None) -> None:
+        dash = None
+        if getattr(self.cfg.runtime, "color", True):
+            try:
+                from . import ui
+                from .logger import use_dashboard
+
+                ui.set_course(f"{course.title}  [{course.key}]")
+                use_dashboard()
+                dash = ui.Dashboard()
+                dash.start()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("仪表盘启动失败，退回普通输出: %s", exc)
+                dash = None
+
+        try:
+            from . import ui
+
+            ui.bind_queues(video=self.q_video, doc=self.q_doc, quiz=self.q_quiz, hw=self.q_hw)
+            ui.set_chapters(0, len(pending))
+        except Exception:  # noqa: BLE001
+            pass
+
+        threads = [
+            threading.Thread(target=self._scanner, args=(course, pending, rep, deadline),
+                             name="lane-scan", daemon=True),
+            threading.Thread(target=self._document_lane, name="lane-doc", daemon=True),
+            threading.Thread(target=self._quiz_lane, name="lane-quiz", daemon=True),
+            threading.Thread(target=self._homework_lane, name="lane-hw", daemon=True),
+        ]
+        for t in threads:
+            t.start()
+        log.info("并行泳道已启动：扫描 / 视频(主) / 文档 / 章测 / 作业（各自独立，不等彼此）")
+
+        if self.cfg.task.do_homework and (not self.only or "homework" in self.only):
+            self.q_hw.put(course)
+
+        # 主线程 = 视频泳道：只从队列取活，扫描由 lane-scan 负责
+        try:
+            while not self.stop.is_set():
+                item = self.q_video.get()
+                if item is None:
+                    break
+                if deadline and time.time() > deadline:
+                    log.warning("达到单课时间上限 %d 分钟，停止本课", self.cfg.runtime.max_minutes_per_course)
+                    self.stop.set()
+                    break
+                _, ch, job = item
+                try:
+                    from . import ui
+
+                    ui.task_start("video", job.title)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    player = self.pool.tab("video")
+                    player.activate()
+                    st = play_video(self.api, self.cfg, course, ch, job, player=player,
+                                    focus_lock=self.pool.focus)
+                except CaptchaBlocked as exc:
+                    self._block(f"视频任务点触发风控: {exc}")
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    st = TaskStat(kind="video", title=job.title, note=f"异常: {exc}")
+                    log.warning("视频《%s》异常: %s", job.title[:24], exc)
+                self._record(ch, st)
+                try:
+                    from . import ui
+
+                    ui.task_done("video", st.ok, st.note)
+                except Exception:  # noqa: BLE001
+                    pass
+                self.api.s.human_sleep()
+        finally:
+            for q in (self.q_video, self.q_doc, self.q_quiz, self.q_hw):
                 q.put(None)
             for t in threads:
                 t.join()

@@ -34,6 +34,9 @@ class State:
         self.logs: deque[str] = deque(maxlen=500)
         self.active = False
         self.course = ""
+        self.queues: dict[str, object] = {}
+        self.chapter_done = 0
+        self.chapter_total = 0
 
 
 STATE = State()
@@ -41,6 +44,26 @@ STATE = State()
 
 def active() -> bool:
     return STATE.active
+
+
+def bind_queues(**queues) -> None:
+    """把泳道队列交给仪表盘，用来显示“待办 N”。"""
+    with STATE.lock:
+        STATE.queues.update(queues)
+
+
+def set_chapters(done: int, total: int) -> None:
+    with STATE.lock:
+        STATE.chapter_done = done
+        STATE.chapter_total = total
+
+
+def pending(lane: str) -> int:
+    q = STATE.queues.get(lane)
+    try:
+        return int(q.qsize())  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def set_course(title: str) -> None:
@@ -102,15 +125,22 @@ class Dashboard:
             cells = []
             for key, name in LANES:
                 st = dict(STATE.lanes[key])
+                pend = 0
+                q = STATE.queues.get(key)
+                try:
+                    pend = int(q.qsize()) if q is not None else 0  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    pend = 0
                 body = Text()
                 body.append(f"{st['title']}\n", style="bold")
                 style = "cyan" if st["active"] else "grey62"
                 body.append(f"{st['ratio'] * 100:5.1f}%", style=style)
-                body.append(f"   完成 {st['done']}   失败 {st['fail']}\n", style="grey62")
+                body.append(f"  完成 {st['done']}  失败 {st['fail']}  待办 {pend}\n", style="grey62")
                 body.append(st["detail"], style="grey50")
                 cells.append(Panel(body, title=name, border_style="green" if st["active"] else "grey37"))
             logs = "\n".join(list(STATE.logs)[-LOG_LINES:])
             course = STATE.course
+            done, total = STATE.chapter_done, STATE.chapter_total
 
         grid = Table.grid(expand=True)
         for _ in cells:
@@ -119,7 +149,9 @@ class Dashboard:
 
         layout = Layout()
         layout.split_column(
-            Layout(Panel(grid, title=f"课程：{course}" if course else "并行泳道", border_style="cyan"), size=8),
+            Layout(Panel(grid, title=(
+                f"课程：{course}   章节 {done}/{total}" if course else "并行泳道"
+            ), border_style="cyan"), size=8),
             Layout(Panel(Text(logs, style="grey70"), title="日志", border_style="grey37")),
         )
         return layout

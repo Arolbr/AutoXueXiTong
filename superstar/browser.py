@@ -155,6 +155,22 @@ JS_STATE = """(()=>{
 })()"""
 
 # 切到「文档/PDF/课件」卡片
+JS_PAUSE_MEDIA = r"""(()=>{
+  function walk(d, depth){
+    if (depth > 4) return;
+    try {
+      d.querySelectorAll('video,audio').forEach(v=>{
+        try { v.pause(); v.muted = true; } catch(e){}
+      });
+      d.querySelectorAll('iframe').forEach(f=>{
+        try { if (f.contentDocument) walk(f.contentDocument, depth+1); } catch(e){}
+      });
+    } catch(e){}
+  }
+  walk(document, 0);
+  return 1;
+})()"""
+
 JS_OPEN_DOC = """(()=>{
   let clicked=0;
   const want=/文档|PDF|pdf|课件|阅读|资料/;
@@ -794,6 +810,17 @@ class VideoPlayer:
                 return ""
         return ""
 
+    def stop_media(self) -> None:
+        """把页面里所有 <video> 暂停并静音。
+
+        章测/文档泳道打开章节页时，页内视频可能自动播放，和视频泳道抢带宽，
+        表现就是"视频突然长时间无进展"。这里顺手掐掉。
+        """
+        try:
+            self._eval(JS_PAUSE_MEDIA, 6)
+        except Exception:  # noqa: BLE001
+            pass
+
     def activate(self) -> None:
         """把本标签页切到前台。
 
@@ -1293,6 +1320,7 @@ class VideoPlayer:
         time.sleep(12)
         self.inline_captcha()
         self.dismiss_overlays()
+        self.stop_media()      # 章节页里的视频别跟着自动播，省带宽也避免被限速
 
         url = self.chapter_quiz_url()
         if url:
@@ -1416,6 +1444,7 @@ class VideoPlayer:
             clicked = self._eval(JS_OPEN_DOC, 6)
             log.debug("文档卡片点击次数: %s", clicked)
         time.sleep(4)
+        self.stop_media()
         if _held:
             focus_lock.release()
 

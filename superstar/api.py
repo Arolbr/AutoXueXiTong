@@ -613,11 +613,14 @@ class ChaoxingAPI:
                 kind = "video"
             elif t in ("document", "doc") or module in ("insertdoc", "insertimage", "insertimg",
                                                         "insertppt", "document", "doc"):
-                # 没有 job=True、也没有 jobid 的附件 = 正文里的插图/PDF，不是任务点。
-                # 教训（12-03）：这类图在多个章节共用同一批 objectId，
-                # 当成任务点会被反复读几十遍，每遍 72 秒，章节却一个都不减少。
-                # 服务端的「剩余任务点」只数 job=True 的那些，两者必须对齐。
-                if module in ("insertimage", "insertimg", "insertdoc", "insertppt") and not (
+                # 只有 insertimage（正文插图）需要过滤：它们没有 jobid、job 也不是 True，
+                # 而且在多个章节共用同一批 objectId，当成任务点会被反复读几十遍，
+                # 每遍 72 秒，章节却一个都不减少（12-03 实测：40 章 117 次无效阅读）。
+                #
+                # insertdoc / insertppt 不能过滤！实测 3.10：
+                #   module=insertdoc job=None jobid=None，但章节剩余=2（1 视频 + 1 文档），
+                # 说明文档任务点本来就不带 job 标记，过滤掉就整类文档都扫不到了。
+                if module in ("insertimage", "insertimg") and not (
                     a.get("job") or a.get("jobid") or prop.get("jobid")
                 ):
                     continue
