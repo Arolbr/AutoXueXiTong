@@ -613,7 +613,18 @@ class ChaoxingAPI:
                 kind = "video"
             elif t in ("document", "doc") or module in ("insertdoc", "insertimage", "insertimg",
                                                         "insertppt", "document", "doc"):
+                # 没有 job=True、也没有 jobid 的附件 = 正文里的插图/PDF，不是任务点。
+                # 教训（12-03）：这类图在多个章节共用同一批 objectId，
+                # 当成任务点会被反复读几十遍，每遍 72 秒，章节却一个都不减少。
+                # 服务端的「剩余任务点」只数 job=True 的那些，两者必须对齐。
+                if module in ("insertimage", "insertimg", "insertdoc", "insertppt") and not (
+                    a.get("job") or a.get("jobid") or prop.get("jobid")
+                ):
+                    continue
                 kind = "document"
+            elif module in ("insertbook", "book", "insertbook2"):
+                # 图书任务点：走 innerbook 阅读器（图片渲染，翻页要专门的流程）
+                kind = "book"
             elif t in ("workid", "work", "homework") or module in ("work", "insertwork"):
                 kind = "quiz"
             elif module in ("insertbbs", "insertbbsi", "insertaudio"):
@@ -631,6 +642,14 @@ class ChaoxingAPI:
 
             jobid = str(a.get("jobid") or prop.get("jobid") or "")
             obj = str(a.get("objectId") or prop.get("objectid") or "")
+            extra_book = {}
+            if kind == "book":
+                extra_book = {
+                    "jtoken": str(a.get("jtoken") or prop.get("jtoken") or ""),
+                    "end": str(prop.get("end") or ""),
+                    "start": str(prop.get("start") or ""),
+                    "bookname": str(prop.get("bookname") or ""),
+                }
             if not (jobid or obj):
                 continue
             jobs.append(
@@ -653,6 +672,7 @@ class ChaoxingAPI:
                         "module": module,
                         "is_exam": _looks_like_exam(name),
                         "raw": a,
+                        **(extra_book or {}),
                     },
                 )
             )

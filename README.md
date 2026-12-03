@@ -949,3 +949,63 @@ parallel = true    ; false = 回到原来的单线程串行
 - 进度条不再往 stdout 刷，而是画进「视频」那一栏（`_ProgressLine` 检测到仪表盘就改走 `ui.progress`）；
 - 日志原来走 RichHandler，仪表盘模式下换成 `_UiHandler` 推进下方日志区，**文件日志照常写**（`data/logs/` 里仍然是完整记录）；
 - 仪表盘只在并行模式下启用；`[runtime] color = false` 或 `parallel = false` 时退回原来的普通输出。
+
+---
+
+## 20. 图书任务点（insertbook）自动完成（12-03）
+
+### 20.1 以前为什么永远差一个
+
+`insertbook` 的附件长这样（没有 objectId）：
+
+```
+module: insertbook, jobid: 1584532088116190, jtoken: b200697b…, job: True
+property: {bookname: 古代中国政治制度十六讲, start: 1, end: 277}
+```
+
+旧代码里它既没有 `objectid`、也不匹配任何 module 分支，落到 `kind="unknown"` 被 `continue` 掉——
+**任务点根本没进队列**，所以章节永远差 1，日志里也看不出原因。
+
+### 20.2 阅读器的完成条件
+
+`ananas/modules/innerbook/index.html` 里的逻辑：
+
+```js
+window.onchangepage = function (p) {
+  ...
+  if (jobid && p && end && p == end) {          // 翻到最后一页
+    Ext.Ajax.request({ url: "/mooc-ans/job/book?jobid=…&knowledgeid=…",
+                       success: greenligth });  // 打上 ans-job-finished
+  }
+};
+```
+
+阅读器本体是图片/canvas 渲染，DOM 里只有一个 fullscreen 按钮，没有可点的翻页控件，
+所以改成**按同样的语义直接上报**：
+
+```
+GET /mooc-ans/job/book?jobid={jobid}&knowledgeid={kid}&courseid={cid}
+    &clazzid={clazzid}&jtoken={jtoken}&checkMicroTopic=true&microTopicId=
+```
+
+返回 `{"msg":"添加考核点成功","status":true}` 即完成；幂等，重复调用无副作用。
+
+### 20.3 实现与验证
+
+- `api._parse_marg_jobs`：`insertbook` → `kind="book"`，并把 `jtoken / end / start / bookname` 带进 `Job.extra`；
+- `tasks.read_book()`：按上面语义上报，`dry_run` 时只打印；
+- 并行模式下图书任务点进**文档泳道**（纯 HTTP，不占浏览器）。
+
+实测：
+
+```
+1.11 《古代中国政治制度十六讲》277 页 → 剩余 1 → 0，finished=True
+1.16 《中国的抗日战争》293 页        → 剩余 1 → 0，finished=True
+1.18 185 页                          → 剩余 1 → 0，finished=True
+```
+
+### 20.4 顺带修掉的"读正文附件"
+
+`insertdoc / insertimage / insertppt` 里**没有 job=True、也没有 jobid** 的，是正文里的插图/PDF，不是任务点。
+旧代码把它们也当任务点读，每份 72 秒；而且这类图在多个章节共用同一批 objectId，
+抽样 40 个未完成章节就有 117 次无效阅读（约 2.3 小时）。现在统一跳过。

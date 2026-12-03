@@ -32,6 +32,7 @@ class CourseReport:
     chapters_done: int = 0
     video_done: int = 0
     doc_done: int = 0
+    book_done: int = 0
     audio_done: int = 0
     quiz_done: int = 0
     quiz_submitted: int = 0
@@ -50,6 +51,8 @@ class CourseReport:
                     self.doc_done += 1
                 elif st.kind == "audio":
                     self.audio_done += 1
+                elif st.kind == "book":
+                    self.book_done += 1
                 elif st.kind == "quiz":
                     self.quiz_done += 1
             # 只认结构化字段。旧实现靠 note 里有没有「提交成功」四个字，
@@ -230,7 +233,7 @@ class Runner:
         self.report.courses.append(rep)
         console().print(
             f"[green]课程完成[/green] {course.title}  章节 {rep.chapters_done}/{rep.chapters_total}  "
-            f"视频 {rep.video_done} 文档 {rep.doc_done} 测验 {rep.quiz_done}  用时 {rep.elapsed}s"
+            f"视频 {rep.video_done} 文档 {rep.doc_done} 图书 {rep.book_done} 测验 {rep.quiz_done}  用时 {rep.elapsed}s"
         )
         return rep
 

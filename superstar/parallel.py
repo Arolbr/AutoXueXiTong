@@ -40,6 +40,7 @@ from .tasks import (
     TaskStat,
     play_audio,
     play_video,
+    read_book,
     read_document,
 )
 
@@ -82,7 +83,23 @@ class TabPool:
             p.start()
             self._tabs[name] = p
             log.debug("泳道 %s 使用标签页 %s", name, tab["id"][:10])
+            if name != "video":
+                self.activate_video()   # 新建标签页会抢焦点，立刻还给视频
             return p
+
+    def activate_video(self) -> None:
+        """把前台还给视频标签页。
+
+        实测：视频标签页被切到后台会被限速（18 秒只前进 25 秒内容，2x 应该 36 秒），
+        长期在后台还会丢元素。所以其它泳道只在“开始任务”那一瞬间借前台，
+        做完立刻还回来。
+        """
+        v = self._tabs.get("video")
+        if v is not None:
+            try:
+                v.activate()
+            except Exception:  # noqa: BLE001
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -183,6 +200,7 @@ class LaneRunner:
                 ui.task_done("hw", True, f"已交 {self.hw_submitted} / 草稿 {self.hw_saved}")
             except Exception:  # noqa: BLE001
                 pass
+            self.pool.activate_video()
 
     # ------------------------------------------------------------------ 文档 ----
     def _document_lane(self) -> None:
@@ -195,14 +213,17 @@ class LaneRunner:
                 from . import ui
 
                 ui.task_start("doc", job.title)
-                player = self.pool.tab("doc")
-                player.activate()
-                fn = read_document if job.kind == "document" else play_audio
-                if job.kind == "document":
-                    st = fn(self.api, self.cfg, course, ch, job, player=player,
-                            focus_lock=self.pool.focus)
+                if job.kind == "book":
+                    # 图书任务点走接口上报（README §20），不需要开浏览器
+                    st = read_book(self.api, self.cfg, course, ch, job)
                 else:
-                    st = fn(self.api, self.cfg, course, ch, job)
+                    player = self.pool.tab("doc")
+                    player.activate()
+                    if job.kind == "document":
+                        st = read_document(self.api, self.cfg, course, ch, job, player=player,
+                                           focus_lock=self.pool.focus)
+                    else:
+                        st = play_audio(self.api, self.cfg, course, ch, job)
             except CaptchaBlocked as exc:
                 self._block(f"文档任务点触发风控: {exc}")
                 return
@@ -216,6 +237,7 @@ class LaneRunner:
                 ui.task_done("doc", st.ok, st.note)
             except Exception:  # noqa: BLE001
                 pass
+            self.pool.activate_video()
             self.api.s.human_sleep()
 
     # ------------------------------------------------------------------ 章测 ----
@@ -284,6 +306,7 @@ class LaneRunner:
                 ui.task_done("quiz", True, ch.title)
             except Exception:  # noqa: BLE001
                 pass
+            self.pool.activate_video()
             self.api.s.human_sleep()
 
     # ------------------------------------------------------------------ 主流程 ----
@@ -336,6 +359,8 @@ class LaneRunner:
                         if job.kind == "document" and self.cfg.task.do_document:
                             self.q_doc.put((course, ch, job))
                         elif job.kind == "audio" and self.cfg.task.do_audio:
+                            self.q_doc.put((course, ch, job))
+                        elif job.kind == "book":
                             self.q_doc.put((course, ch, job))
 
                 if self.cfg.task.do_quiz and ((not self.only) or "quiz" in self.only):

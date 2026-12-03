@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 import threading
@@ -297,6 +298,61 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
 
 
 # ====================================================================== 文档 ====
+def read_book(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job) -> TaskStat:
+    """图书任务点。
+
+    innerbook 阅读器是图片/canvas 渲染的，DOM 里没有可点击的翻页控件（只有一个 fullscreen）。
+    但从阅读器 JS 里能看清它的完成条件：
+
+        window.onchangepage = function(p) {
+            if (jobid && p && end && p == end) {          // 翻到最后一页
+                Ext.Ajax.request({url: "/mooc-ans/job/book?jobid=..&knowledgeid=.."})  // -> greenligth()
+            }
+        }
+
+    也就是「翻到 end 页时报一次 /mooc-ans/job/book」。这里直接按同样的语义上报，
+    参数全部取自 mArg 的附件（jobid / jtoken / end），完成后由章节剩余任务点复查确认。
+    """
+    st = TaskStat(kind="book", title=job.title)
+    if cfg.runtime.dry_run:
+        st.skipped = True
+        st.note = "[演练] 跳过图书任务点"
+        return st
+
+    jobid = str(job.job_id or "")
+    jtoken = str(job.extra.get("jtoken") or "")
+    end = str(job.extra.get("end") or "")
+    if not (jobid and jtoken):
+        st.note = "图书任务点缺少 jobid/jtoken，无法上报"
+        log.warning("图书任务点《%s》: %s", job.title[:26], st.note)
+        return st
+
+    url = (
+        f"https://mooc1.chaoxing.com/mooc-ans/job/book?jobid={jobid}"
+        f"&knowledgeid={chapter.knowledge_id}&courseid={course.course_id}"
+        f"&clazzid={course.clazz_id}&jtoken={jtoken}"
+        f"&checkMicroTopic=true&microTopicId="
+    )
+    try:
+        r = api.s.get(url, referer=api.study_url(course, chapter))
+        body = (r.text or "").strip()
+        ok = False
+        try:
+            ok = bool(json.loads(body).get("status"))
+        except Exception:  # noqa: BLE001
+            ok = '"status":true' in body.replace(" ", "")
+    except Exception as exc:  # noqa: BLE001
+        st.note = f"图书上报异常: {exc}"
+        log.warning("图书任务点《%s》异常: %s", job.title[:26], exc)
+        return st
+
+    st.ok = ok
+    st.note = (f"图书任务点已上报完成（共 {end or '?'} 页）" if ok
+               else f"图书上报未通过: {body[:60]}")
+    (log.info if ok else log.warning)("图书任务点《%s》: %s", job.title[:26], st.note)
+    return st
+
+
 def read_document(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job,
                   player: VideoPlayer | None = None, focus_lock: Any = None) -> TaskStat:
     st = TaskStat(kind="document", title=job.title)
@@ -375,6 +431,9 @@ def handle_job(
         if not cfg.task.do_audio:
             return TaskStat(kind="audio", title=job.title, skipped=True, note="do_audio=false")
         return play_audio(api, cfg, course, chapter, job)
+
+    if job.kind == "book":
+        return read_book(api, cfg, course, chapter, job)
 
     if job.kind == "quiz":
         if not cfg.task.do_quiz:
