@@ -1,7 +1,7 @@
 # AutoXueXiTong · 学习通自动化
 
 自动完成学习通的**课程任务点（视频/文档/音频）、章节测验、作业**。
-所有可变参数集中在 **`config.ini`**，改配置不用动代码。因为**`config.ini`**包含敏感信息, 所以我只上传了**`config.example.ini`** **如果遇到问题请在Github提交Issues, 提交Issues时请描述清楚问题并且附带日志以便处理** 具体的图文教程在`https://blog.csdn.net/qq_41595335/article/details/171774118`
+所有可变参数集中在 **`config.ini`**，改配置不用动代码。因为**`config.ini`**包含敏感信息, 所以我只上传了**`config.example.ini`** **如果遇到问题请在Github提交Issues, 提交Issues时请描述清楚问题并且附带日志以便处理** 
 
 ---
 
