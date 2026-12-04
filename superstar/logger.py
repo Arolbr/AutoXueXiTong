@@ -1,6 +1,7 @@
 """统一日志：控制台（rich 彩色）+ 按天滚动文件。"""
 from __future__ import annotations
 
+import contextvars
 import logging
 import sys
 from datetime import datetime
@@ -11,6 +12,24 @@ from rich.console import Console
 from rich.logging import RichHandler
 
 _console = Console(stderr=False, soft_wrap=True)
+_task_id: contextvars.ContextVar[str] = contextvars.ContextVar("task_id", default="-")
+
+
+def set_task_id(tid: str) -> None:
+    """给当前线程绑定任务 ID，日志里会带 [tid]。"""
+    _task_id.set(tid or "-")
+
+
+class _TaskFilter(logging.Filter):
+    """把任务 ID / 错误码塞进日志记录。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:  # noqa: D102
+        tid = _task_id.get()
+        record.task = f"[{tid}] " if tid and tid != "-" else ""
+        code = getattr(record, "code", "") or ""
+        record.code = f" ({code})" if code else ""
+        return True
+
 _initialized = False
 
 LEVEL_COLORS = {
@@ -56,8 +75,12 @@ def setup(log_dir: Path, level: str = "INFO", color: bool = True, keep_days: int
         encoding="utf-8",
     )
     fh.setFormatter(
-        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
+        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s%(task)s: %(message)s", "%Y-%m-%d %H:%M:%S")
     )
+
+    flt = _TaskFilter()
+    for h in (ch, fh):
+        h.addFilter(flt)
 
     root.addHandler(ch)
     root.addHandler(fh)

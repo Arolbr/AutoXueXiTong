@@ -19,6 +19,7 @@ from .ai import AIAnswerer
 from .api import CaptchaBlocked, ChaoxingAPI, Chapter, Course, Job
 from .browser import VideoPlayer
 from .config import Config
+from .engine import Task, dispatch, handler_for, register
 from .logger import get
 
 log = get("task")
@@ -109,6 +110,7 @@ def _solve_captcha(api: ChaoxingAPI, referer: str, player: Any = None) -> bool:
     return False
 
 
+@register("video")
 def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job,
                player: VideoPlayer | None = None, focus_lock: Any = None) -> TaskStat:
     st = TaskStat(kind="video", title=job.title)
@@ -298,6 +300,7 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
 
 
 # ====================================================================== 文档 ====
+@register("book")
 def read_book(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job) -> TaskStat:
     """图书任务点。
 
@@ -353,6 +356,7 @@ def read_book(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, j
     return st
 
 
+@register("document")
 def read_document(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job,
                   player: VideoPlayer | None = None, focus_lock: Any = None) -> TaskStat:
     st = TaskStat(kind="document", title=job.title)
@@ -385,6 +389,7 @@ def read_document(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapte
 
 
 # ====================================================================== 音频 ====
+@register("audio")
 def play_audio(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, job: Job) -> TaskStat:
     st = TaskStat(kind="audio", title=job.title)
     wait = max(1, cfg.task.doc_read_seconds)
@@ -431,6 +436,17 @@ def handle_job(
         if not cfg.task.do_audio:
             return TaskStat(kind="audio", title=job.title, skipped=True, note="do_audio=false")
         return play_audio(api, cfg, course, chapter, job)
+
+    fn = handler_for(job.kind)
+    if fn is not None:
+        try:
+            return dispatch(Task(kind=job.kind, course=course, chapter=chapter, job=job),
+                            api, cfg, course, chapter, job)
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "fatal", False):
+                raise
+            log.warning("任务点 %s 执行异常: %s", job.kind, exc)
+            return TaskStat(kind=job.kind, title=job.title, note=f"异常: {exc}")
 
     if job.kind == "book":
         return read_book(api, cfg, course, chapter, job)
