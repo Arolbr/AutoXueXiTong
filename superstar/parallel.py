@@ -140,7 +140,7 @@ class LaneRunner:
         self.chapters: dict[str, Chapter] = {}
         from .review import ReviewService
 
-        self.reviewer = ReviewService(ai)
+        self.reviewer = ReviewService(ai, max_rounds=getattr(cfg.ai, "review_max_rounds", 10))
         self.hw_total = 0
         self.hw_submitted = 0
         self.hw_saved = 0
@@ -512,7 +512,9 @@ class LaneRunner:
                 t.join(timeout=3)      # 工作线程是 daemon，最多等 3 秒
             self.reviewer.stop()
             self.pool.close()
-            log.info("并行泳道已收工（复查 %d 题，改判 %d 题）", self.reviewer.checked, self.reviewer.changed)
+            log.info("并行泳道已收工（复查 %d 题 / %d 轮，改判 %d 题，争议 %d 题）",
+                     self.reviewer.checked, self.reviewer.rounds,
+                     self.reviewer.changed, self.reviewer.disputed)
 
         # ---- 汇总到课程报告 ----
         for key, stats in list(self.stats.items()):

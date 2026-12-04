@@ -133,7 +133,8 @@ class AICfg:
 
     # ---- 答案复查：独立重新作答，投票定案（0 = 关闭）----
     verify_rounds: int = 0          # 首次作答之外，再做几轮独立复核
-    verify_min_agreement: float = 0.5   # 至少这个比例的结果一致才采纳该答案
+    verify_min_agreement: float = 0.5
+    review_max_rounds: int = 10     # 单题最多复查几轮（投票制）
 
     # ---- 本地 OCR：截图转文字，绕过字体混淆（不需要 key）----
     ocr_enabled: bool = True
@@ -389,6 +390,7 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
             per_question_timeout=_as_int(ai.get("per_question_timeout"), 90),
             verify_rounds=verify_rounds,
             verify_min_agreement=_as_float(ai.get("verify_min_agreement"), 0.5),
+            review_max_rounds=_as_int(ai.get("review_max_rounds"), 10),
             ocr_enabled=_as_bool(ai.get("ocr_enabled"), True),
         ),
         vision=VisionCfg(

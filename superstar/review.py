@@ -1,18 +1,25 @@
 """答案复查服务：一条独立线程，做题线程边做边把题丢过来复核。
 
-为什么单开一条线程：
-    AI 首次作答和复核是两次独立调用，串行做等于把 AI 往返时间翻倍；
-    做成"做题线程继续做下一题，复核线程在后面查上一题"就能重叠起来。
+投票规则（按 YG 的口径）
+------------------------
+    A1 = 首次作答
+    R1 = 第 1 次复查
+    · R1 == A1                      → 直接采用（2/2 过半）
+    · R1 != A1 → R2
+        · R2 == R1                  → 采用 R1（2 票 vs 1 票，过半即停）
+        · R2 == A1                  → 采用 A1（2 票 vs 1 票，过半即停）
+        · R2 又不同                 → 继续 R3、R4…
+    · 中途只要有某个答案票数过半（n*2 > 总票数）就停
+    · 单题复查上限 10 次；到顶仍无过半，取票数最多的（平票取更早出现的）
 
-复核内容：
-    · 客观题（单选/多选/判断）用 allow_db=False 重新独立作答（不吃题库缓存）；
-    · 与首次答案不一致 → 以复核为准，返回新的 Answer；
-    · 首次为空（没答上）→ 复核有答案就用复核的，直接补上。
+为什么这样停：三次投票里 2:1 已经是确定多数，再问只是烧 token；
+全都互相不同说明这题本身有歧义，那就问满 10 次取众数。
 """
 from __future__ import annotations
 
 import queue
 import threading
+from collections import Counter
 from concurrent.futures import Future
 from typing import Any
 
@@ -24,13 +31,16 @@ OBJECTIVE = ("single", "multiple", "judge")
 
 
 class ReviewService:
-    def __init__(self, answerer: Any):
+    def __init__(self, answerer: Any, max_rounds: int = 10):
         self.answerer = answerer
+        self.max_rounds = max(1, int(max_rounds or 10))
         self.q: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self.changed = 0
-        self.checked = 0
+        self.checked = 0        # 复查过的题数
+        self.changed = 0        # 改判的题数
+        self.rounds = 0         # 累计复查轮数
+        self.disputed = 0       # 问到上限仍无过半的题数
 
     # ------------------------------------------------------------ 生命周期 ----
     def start(self) -> None:
@@ -48,13 +58,36 @@ class ReviewService:
 
     # ------------------------------------------------------------ 对外接口 ----
     def check_async(self, question: Any, first: Any) -> Future:
-        """把「首次答案」交给复核线程，立刻返回 Future。"""
         fut: Future = Future()
         if question.qtype not in OBJECTIVE:
             fut.set_result(None)
             return fut
         self.q.put((question, first, fut))
         return fut
+
+    # ------------------------------------------------------------ 投票 ----
+    def _vote(self, question: Any, first_value: str) -> tuple[str, list[str], bool]:
+        """返回 (最终答案, 投票序列, 是否过半)。"""
+        votes: list[str] = [first_value] if first_value else []
+        for rnd in range(1, self.max_rounds + 1):
+            try:
+                extra = self.answerer.answer(question, allow_db=False)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("复查第 %d 轮异常（%s）: %s", rnd, getattr(question, "qid", ""), exc)
+                continue
+            self.rounds += 1
+            val = str(getattr(extra, "value", "") or "")
+            if not val:
+                continue                     # 没答上不算一票
+            votes.append(val)
+            counts = Counter(votes)
+            top, n = counts.most_common(1)[0]
+            if n * 2 > len(votes):
+                return top, votes, True
+        if not votes:
+            return "", [], False
+        counts = Counter(votes)
+        return counts.most_common(1)[0][0], votes, False
 
     # ------------------------------------------------------------ 工作线程 ----
     def _loop(self) -> None:
@@ -63,26 +96,34 @@ class ReviewService:
             if item is None:
                 return
             question, first, fut = item
+            first_value = str(getattr(first, "value", "") or "")
             try:
-                again = self.answerer.answer(question, allow_db=False)
+                winner, votes, majority = self._vote(question, first_value)
             except Exception as exc:  # noqa: BLE001
-                log.debug("复查异常（%s）: %s", getattr(question, "qid", ""), exc)
+                log.debug("复查失败（%s）: %s", getattr(question, "qid", ""), exc)
                 fut.set_result(None)
                 continue
 
             self.checked += 1
-            old = str(getattr(first, "value", "") or "")
-            new = str(getattr(again, "value", "") or "")
-            if new and new != old:
+            if not winner:
+                fut.set_result(None)
+                continue
+            if not majority:
+                self.disputed += 1
+                log.warning("复查 %s 问到 %d 轮仍无过半：%s → 取 %r",
+                            question.qid, len(votes), " / ".join(votes), winner)
+
+            if winner != first_value:
                 self.changed += 1
-                log.info("复查改判 %s（%s）：%r -> %r", question.qid, question.qtype, old, new)
-                again.source = "review"
-                again.accepted = True
-                fut.set_result(again)
-            elif not old and new:
-                self.changed += 1
-                again.source = "review"
-                again.accepted = True
-                fut.set_result(again)
+                log.info("复查改判 %s（%s）：%r -> %r  票型 %s",
+                         question.qid, question.qtype, first_value or "-", winner,
+                         " / ".join(votes))
+                rev = type(first)(
+                    question=question, value=winner,
+                    confidence=getattr(first, "confidence", 0.0),
+                    source="review", accepted=True,
+                )
+                fut.set_result(rev)
             else:
+                log.debug("复查确认 %s：%r（%s）", question.qid, winner, " / ".join(votes))
                 fut.set_result(None)

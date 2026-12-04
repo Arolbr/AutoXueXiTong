@@ -682,6 +682,7 @@ class VideoPlayer:
         self._profile = Path(profile_dir) if profile_dir else Path(self.vcfg.profile_dir)
         self.label = label
         self._target_id = target_id      # 非空 = 挂到已有浏览器的一个标签页（不自己启进程）
+        self._last_url = ""              # 最近一次导航的 URL，用于复用标签页
 
     # ------------------------------------------------------------------ 生命周期 ----
     def __enter__(self) -> "VideoPlayer":
@@ -854,6 +855,7 @@ class VideoPlayer:
             log.debug("切换到前台失败（忽略）: %s", exc)
 
     def _navigate(self, url: str) -> None:
+        self._last_url = url
         self._send("Network.enable")
         self._send("Page.enable")
         self._send("Runtime.enable")
@@ -1452,10 +1454,15 @@ class VideoPlayer:
             focus_lock.acquire()
             _held = True
         self.activate()
-        self._navigate(study_url)
-        time.sleep(10)
-        self.inline_captcha()
-        self.dismiss_overlays()
+        # 同一章节的多份课件复用当前标签页：省掉一次导航 + 10 秒等待
+        if self._last_url == study_url:
+            log.debug("文档：页面未变，复用当前标签页")
+            self.dismiss_overlays()
+        else:
+            self._navigate(study_url)
+            time.sleep(10)
+            self.inline_captcha()
+            self.dismiss_overlays()
         time.sleep(2)
         # 先按名字/objectId 精确点开这一张卡片；点不到再退回「点所有像卡片的标签」
         hit = self.open_card(card_name or title, object_id) if (card_name or object_id or title) else 0
