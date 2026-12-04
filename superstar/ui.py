@@ -37,7 +37,8 @@ class State:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.lanes = {
-            key: {"title": "等待中", "detail": "", "ratio": 0.0, "done": 0, "fail": 0, "active": False}
+            key: {"title": "等待中", "detail": "", "ratio": 0.0, "done": 0, "fail": 0,
+                  "active": False, "pending": -1}
             for key, _ in LANES
         }
         self.logs: deque[str] = deque(maxlen=500)
@@ -90,6 +91,14 @@ def update(lane: str, **kw) -> None:
             st.update(kw)
 
 
+def set_pending(lane: str, n: int) -> None:
+    """手动设置某泳道的待办数（作业是按条计数，队列里只有一个课程对象）。"""
+    with STATE.lock:
+        st = STATE.lanes.get(lane)
+        if st is not None:
+            st["pending"] = int(n)
+
+
 def task_start(lane: str, title: str) -> None:
     update(lane, title=title[:38], detail="进行中", active=True, ratio=0.0)
 
@@ -137,12 +146,13 @@ class Dashboard:
             cells = []
             for key, name in LANES:
                 st = dict(STATE.lanes[key])
-                pend = 0
-                q = STATE.queues.get(key)
-                try:
-                    pend = int(q.qsize()) if q is not None else 0  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001
-                    pend = 0
+                pend = st.get("pending", -1)
+                if pend is None or pend < 0:
+                    q = STATE.queues.get(key)
+                    try:
+                        pend = int(q.qsize()) if q is not None else 0  # type: ignore[attr-defined]
+                    except Exception:  # noqa: BLE001
+                        pend = 0
                 body = Text()
                 body.append(f"{st['title']}\n", style="bold")
                 style = "cyan" if st["active"] else "grey62"

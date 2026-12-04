@@ -376,6 +376,14 @@ def answer_questions(
                 )
         else:
             ans = answerer.answer(q)
+        # 低置信但 AI 给了答案的客观题：照样填。
+        # 空着 = 必 0 分；填错也是 0 分，但 AI 首选答对的概率远高于随机，
+        # 所以「不空题」比「严格阈值」更划算（用户实测空题率高）。
+        if (not ans.accepted) and ans.value and q.qtype in ("single", "multiple", "judge"):
+            ans.accepted = True
+            ans.reason = (ans.reason + "；低置信仍采纳，避免空题").strip("；")
+            ans.source = "low-conf"
+
         results.append(ans)
         flag = "✔" if ans.accepted else "✖"
         tag = " [图]" if q.has_image else ""
@@ -390,6 +398,7 @@ def ocr_questions(questions: list[Question], player: Any, cfg: Config) -> dict[i
     """给每道题截图并 OCR，用干净文本替换被字体混淆的题干。返回 {题序: 截图base64}。"""
     shots: dict[int, str] = {}
     if player is None or not cfg.ai.ocr_enabled:
+        log.warning("题目文本来自 DOM；若命中 font-cxsecret 会变成乱码，建议开启 [ai] ocr_enabled")
         return shots
     from .ocr import get_ocr
 
@@ -418,6 +427,12 @@ def ocr_questions(questions: list[Question], player: Any, cfg: Config) -> dict[i
             q.raw["ocr"] = True
             q.raw["ocr_options"] = True
             log.debug("第 %d 题 OCR 覆盖题干+选项 %d 项: %s", i + 1, len(opts), stem[:40])
+        elif stem and len(stem) >= 4:
+            # 选项没切出来也要覆盖题干：宁可题干是 OCR 的、选项用 DOM 的字母，
+            # 也比把混淆字形喂给 AI 强（12-04 微生物学就是这样把答案答歪的）。
+            q.stem = stem[:1500]
+            q.raw["ocr"] = True
+            log.warning("第 %d 题只 OCR 到题干，选项仍用 DOM（可能混淆）: %s", i + 1, stem[:30])
         elif len(cleaned) >= max(8, int(len(q.stem) * 0.5)):
             log.debug("第 %d 题 OCR: %s", i + 1, cleaned[:60])
             q.stem = cleaned[:1500]
@@ -695,6 +710,32 @@ def _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
         log.warning(res.message)
         return res
 
+    # ---------- 字体反混淆（font-cxsecret）----------
+    # DOM 里是「病嬿嬾孀」这种假字，直接喂 AI 必错；先用页面自带字体
+    # 把字形和标准汉字比对，还原成真字，再走 OCR（OCR 只留作兜底）。
+    if "font-cxsecret" in json.dumps(items, ensure_ascii=False):
+        try:
+            from .fontmap import apply as _fm_apply
+            from .fontmap import ensure_mapping
+
+            sample = "".join(q.stem + "".join(t for _, t in q.options) for q in questions)
+            mp = ensure_mapping(player, getattr(api, "s", None), sample)
+            if mp:
+                hit = 0
+                for q in questions:
+                    before = q.stem
+                    q.stem = _fm_apply(mp, q.stem)
+                    q.options = [(l, _fm_apply(mp, t)) for l, t in q.options]
+                    if q.stem != before:
+                        hit += 1
+                    q.raw["deobf"] = True
+                log.info("字体反混淆：还原 %d 个字形，覆盖 %d 题", len(mp), hit)
+                res.message += f"；字体反混淆 {len(mp)} 字"
+            else:
+                log.warning("字体反混淆没建出映射，退回 OCR")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("字体反混淆失败: %s", exc)
+
     shots = ocr_questions(questions, player, cfg)
     from .vision import VisionAnswerer
 
@@ -759,6 +800,68 @@ def _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
     total_filled = filled.get("filled", 0) + filled_text.get("filled", 0)
     res.message += f"，已填选择 {filled.get('filled', 0)} 题、填空/简答 {filled_text.get('filled', 0)} 题"
 
+    # ---------- 复查补填 ----------
+    # 首轮填不进去的题（AI 有答案但 DOM 没对上 / 答案低于阈值被丢弃），
+    # 换一条路径重答一次：跳过题库缓存、走完整 AI 调用（含 verify_rounds 复查），
+    # 仍然填不上才走最后的盲选兜底。
+    failed = [d for d in (filled.get("details") or []) if not d.get("ok")]
+    retry_sel: list[dict[str, Any]] = []
+    retry_txt: list[dict[str, Any]] = []
+    by_qid = {str(q.qid): q for q in questions}
+    for d in failed:
+        q = by_qid.get(str(d.get("qid") or ""))
+        if q is None:
+            continue
+        try:
+            again = answerer.answer(q, allow_db=False)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("复查重答失败（%s）: %s", q.qid, exc)
+            continue
+        if not again.value:
+            continue
+        if q.qtype in ("single", "multiple"):
+            retry_sel.append({"qid": q.qid, "letters": list(again.value)})
+        elif q.qtype == "judge":
+            retry_sel.append({"qid": q.qid, "letters": [], "match": again.value})
+        elif q.qtype == "fill":
+            retry_txt.append({"qid": q.qid, "values": [v for v in again.value.split("|||") if v != ""]})
+        else:
+            retry_txt.append({"qid": q.qid, "values": [again.value]})
+
+    if retry_sel or retry_txt:
+        log.warning("复查补填：首轮 %d 题没填上，重新作答 %d 题", len(failed), len(retry_sel) + len(retry_txt))
+        if retry_sel:
+            filled2 = player.fill_answers(retry_sel, ctx=ctx)
+            total_filled += filled2.get("filled", 0)
+            res.message += f"，复查补填选择 {filled2.get('filled', 0)} 题"
+        if retry_txt:
+            player.open_text_editors([p2["qid"] for p2 in retry_txt], ctx=ctx)
+            _t.sleep(1.2)
+            filled_t2 = player.fill_text_answers(retry_txt, ctx=ctx)
+            total_filled += filled_t2.get("filled", 0)
+            res.message += f"，复查补填文本 {filled_t2.get('filled', 0)} 题"
+
+    # 兜底：复查也没填上的，点第一个选项，至少不留白。
+    want = len(pairs)
+    got = filled.get("filled", 0)
+    if got < want:
+        ff = player.force_fill_all() if hasattr(player, "force_fill_all") else {}
+        if ff.get("fixed"):
+            log.warning("有 %d 题没填上，已兜底补选 %d 题", want - got, ff["fixed"])
+            res.message += f"，兜底补选 {ff['fixed']} 题"
+
+    # ---------- 硬闸：混淆页面 OCR 没覆盖就不提交 ----------
+    # DOM 是 font-cxsecret 混淆字形，OCR 没覆盖到的话喂给 AI 的就是乱码，
+    # 提交上去等于瞎答（还占次数）。宁可跳过，让人工处理。
+    if "font-cxsecret" in json.dumps(items, ensure_ascii=False):
+        covered = sum(1 for q in questions if q.raw.get("ocr"))
+        if len(questions) and covered * 2 < len(questions):
+            log.error("题干命中字体混淆，但 OCR 只覆盖 %d/%d 题，为避免提交乱码答案，已跳过提交",
+                      covered, len(questions))
+            res.message += f"；OCR 仅覆盖 {covered}/{len(questions)} 题，已跳过提交"
+            return res
+        res.message += f"；OCR 覆盖 {covered}/{len(questions)} 题"
+
     # 提交（受 [quiz] auto_submit 控制）
     if cfg.runtime.dry_run:
         res.message += "（演练模式，未提交）"
@@ -776,7 +879,12 @@ def _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
             score = _extract_score({"text": str(page_now)})
             if score:
                 res.score = score
-        res.message += f"；提交={sub.get('confirmed')}；页面={str(page_now)[:60]}"
+        # 页面文本在混淆课程里是乱码（font-cxsecret），别把乱码写进日志
+        snippet = str(page_now)[:60]
+        rare = sum(1 for ch in snippet if "\u3400" <= ch <= "\u4dbf" or "\u5b00" <= ch <= "\u5caf")
+        if rare > len(snippet) * 0.2:
+            snippet = "（字体混淆，文本不可读）"
+        res.message += f"；提交={sub.get('confirmed')}；页面={snippet}"
 
     if "font-cxsecret" in json.dumps(items, ensure_ascii=False):
         res.message += "；题干含字体混淆，已用 OCR 校正"

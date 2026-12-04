@@ -95,12 +95,12 @@ class ChapterResult:
 
 
 # ====================================================================== 视频 ====
-def _solve_captcha(api: ChaoxingAPI, referer: str) -> bool:
+def _solve_captcha(api: ChaoxingAPI, referer: str, player: Any = None) -> bool:
     """过学习通 9010 验证码（ddddocr 自动识别 + 人工兜底）。返回是否已通过。"""
     try:
         from .captcha import solve as _solve
 
-        if _solve(api.s, referer):
+        if _solve(api.s, referer, player=player):
             log.info("验证码已通过")
             return True
         log.warning("验证码未通过")
@@ -145,7 +145,7 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                 loc = pre.headers.get("Location") or ""
                 if pre.status_code in (301, 302) and "antispider" in loc:
                     log.warning("study 页被风控拦截（antispider），先解验证码: %s", job.title[:24])
-                    if not _solve_captcha(api, url):
+                    if not _solve_captcha(api, url, player):
                         raise CaptchaBlocked(
                             "验证码未通过（验证码图接口可能已不给图），账号疑似被风控"
                         )
@@ -208,7 +208,7 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                 ):
                     blocked_retried = True
                     log.warning("播放页命中风控，先解验证码再重播: %s", job.title[:24])
-                    if not _solve_captcha(api, url):
+                    if not _solve_captcha(api, url, player):
                         raise CaptchaBlocked(
                             "播放页命中风控且验证码未通过，账号疑似被风控"
                         )

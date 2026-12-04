@@ -94,6 +94,102 @@ def _fetch_image(session: Any, referer: str, tries: int = 3) -> bytes:
     return b""
 
 
+
+# ---------------------------------------------------------------- 页面路径 ----
+# 站点改版后 /processVerifyPng.ac 已经 404（2026-12-04 实测），
+# 所以不再猜地址：直接从风控页 DOM 里找验证码图片 / 提交框。
+JS_FIND_CAPTCHA = r"""(()=>{
+  const urls=[];
+  function walk(doc, depth){
+    if(depth>3) return;
+    try{
+      doc.querySelectorAll('img').forEach(im=>{
+        const s=im.src||'';
+        if(/verify|captcha|processVerify|\.png/i.test(s)) urls.push(s);
+      });
+      doc.querySelectorAll('iframe,frame').forEach(f=>{
+        try{ if(f.contentDocument) walk(f.contentDocument, depth+1); }catch(e){}
+      });
+    }catch(e){}
+  }
+  walk(document,0);
+  return JSON.stringify([...new Set(urls)].slice(0,8));
+})()"""
+
+JS_FETCH_B64 = r"""(async(u)=>{
+  try{
+    const r=await fetch(u,{credentials:'include'});
+    const b=await r.arrayBuffer(); const a=new Uint8Array(b);
+    let s=''; for(let i=0;i<a.length;i++) s+=String.fromCharCode(a[i]);
+    return JSON.stringify({ok:true, len:a.length, b64:btoa(s)});
+  }catch(e){ return JSON.stringify({ok:false, err:String(e)}); }
+})"""
+
+JS_SUBMIT_CAPTCHA = r"""((code)=>{
+  function walk(doc, depth){
+    if(depth>3) return false;
+    try{
+      const inp=doc.querySelector('input[name*=code],input[id*=code],input[placeholder*=验证码],input[placeholder*=图片]');
+      if(inp){
+        inp.value=code;
+        inp.dispatchEvent(new Event('input',{bubbles:true}));
+        inp.dispatchEvent(new Event('change',{bubbles:true}));
+        const btn=doc.querySelector('button[type=submit],input[type=submit],.submit,a.submit,.btn-submit');
+        if(btn){ btn.click(); return true; }
+        const form=inp.closest('form');
+        if(form){ form.submit(); return true; }
+      }
+      for(const f of doc.querySelectorAll('iframe,frame')){
+        try{ if(f.contentDocument && walk(f.contentDocument, depth+1)) return true; }catch(e){}
+      }
+    }catch(e){}
+    return false;
+  }
+  return walk(document,0);
+})"""
+
+
+def _page_image(player: Any) -> bytes:
+    """从风控页 DOM 里找验证码图并下载（自带 cookie）。"""
+    if player is None:
+        return b""
+    try:
+        raw = player._eval(JS_FIND_CAPTCHA, 15)
+        urls = json.loads(raw) if raw else []
+    except Exception:  # noqa: BLE001
+        urls = []
+    for u in urls or []:
+        try:
+            js = f"({JS_FETCH_B64})({json.dumps(u)})"
+            out = player._eval(f"(async()=>{js})()", 25)
+            data = json.loads(out) if out else {}
+            if data.get("ok") and data.get("b64"):
+                img = base64.b64decode(data["b64"])
+                if len(img) >= 200:
+                    log.info("从页面拿到验证码图（%d 字节）", len(img))
+                    return img
+        except Exception:  # noqa: BLE001
+            continue
+    return b""
+
+
+def _page_submit(player: Any, code: str) -> bool:
+    if player is None:
+        return False
+    try:
+        return bool(player._eval(f"({JS_SUBMIT_CAPTCHA})({json.dumps(code)})", 15))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _grab(session: Any, referer: str, player: Any = None, tries: int = 1) -> bytes:
+    """先走接口，接口没了（404）就走页面。"""
+    img = _fetch_image(session, referer, tries=tries)
+    if img:
+        return img
+    return _page_image(player)
+
+
 def _post_code(session: Any, referer: str, code: str) -> tuple[bool, str]:
     """提交验证码，返回 (是否通过, 状态)。
 
@@ -228,7 +324,7 @@ def _prompt_manual(p: Path, attempt: int = 1, timeout: float = MANUAL_TIMEOUT) -
 
 
 def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
-          allow_manual: bool = True) -> bool:
+          allow_manual: bool = True, player: Any = None) -> bool:
     """抓图 -> 识别 -> 提交。自动重试 max_auto 次，全失败转人工。
 
     返回 True 表示服务端接受了这次验证码（调用方仍需复查接口是否真的放行）。
@@ -236,15 +332,15 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
     # ---------- 阶段一：自动识别重试 ----------
     fetch_fail = 0
     for rnd in range(1, max_auto + 1):
-        img = _fetch_image(session, referer, tries=1)
+        img = _grab(session, referer, player, tries=1)
         if not img:
             fetch_fail += 1
             # 连图都拿不到，说明这个会话已经被挡在验证码接口外面了：
             # 继续撞只会把风控评分刷得更高，直接停。
             if fetch_fail >= 3:
                 log.error(
-                    "连续 %d 次拿不到验证码图片（接口不给图），疑似已被临时封禁；"
-                    "本次不再重试，建议休息 30~60 分钟或换网络后重跑",
+                    "连续 %d 次没拿到验证码图（旧接口已 404，页面里也没找到图片）；"
+                    "若是站点又改版，请把风控页 URL 反馈给作者",
                     fetch_fail,
                 )
                 return False
@@ -256,7 +352,7 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
             log.warning("验证码识别失败（第 %d/%d 次）", rnd, max_auto)
             time.sleep(0.8)
             continue
-        if _submit(session, referer, code):
+        if _submit(session, referer, code) or _page_submit(player, code):
             log.info("验证码通过（第 %d/%d 次）", rnd, max_auto)
             return True
         log.warning("验证码 %s 被拒（第 %d/%d 次），换图重试", code, rnd, max_auto)
@@ -283,7 +379,7 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
     timeouts = 0
     while wrong < MAX_MANUAL and prompts < MAX_PROMPTS:
         prompts += 1
-        img = _fetch_image(session, referer)
+        img = _grab(session, referer, player)
         if not img:
             log.warning("第 %d 张验证码图没抓到（接口不给图）", prompts)
             if prompts >= 3:
@@ -310,6 +406,8 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
             log.warning("输入的不是 %d~%d 位字母数字：%r", MIN_CODE, MAX_CODE, code)
             continue
         ok, status = _post_code(session, referer, clean)
+        if not ok and _page_submit(player, clean):
+            ok, status = True, "ok"
         if ok:
             log.info("手动验证码通过")
             return True

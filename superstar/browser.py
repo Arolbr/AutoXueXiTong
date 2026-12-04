@@ -477,6 +477,25 @@ JS_WORK_PICK = (
 # 填答案：选择题点选项、判断题按「正确/错误 ↔ 对/错/√/×」比对。
 # 判断题页面的 input#answer{qid} 存的是选项字母（A/B），不是「正确」两个字，
 # 所以这类题只校验「确实点中了某个选项」，不能拿 want 去比 input。
+JS_FORCE_FILL = r"""(()=>{
+  const qs=[...document.querySelectorAll('.TiMu, .questionLi, div[id^="question"]')];
+  let scanned=0, fixed=0;
+  qs.forEach(q=>{
+    scanned++;
+    const chosen=q.querySelector('input[type=radio]:checked, input[type=checkbox]:checked, .answerBg.active, .answerBg.cur');
+    if(chosen) return;
+    const boxes=[...q.querySelectorAll('.answerBg, .answerBg2, ul.optionLi li, .mark_letter li, ul.Zy_ulTop li, ul.Zy_ulBottom li')];
+    if(!boxes.length) return;
+    try{
+      boxes[0].click();
+      const inp=boxes[0].querySelector('input');
+      if(inp){ inp.checked=true; }
+      fixed++;
+    }catch(e){}
+  });
+  return JSON.stringify({scanned:scanned, fixed:fixed});
+})()"""
+
 JS_FILL = (
     "(()=>{\n"
     + JS_UTIL
@@ -1470,6 +1489,19 @@ class VideoPlayer:
         return res
 
     # ------------------------------------------------------------------ 作答/提交 ----
+    def force_fill_all(self) -> dict[str, int]:
+        """兜底：把页面上所有"没选中任何选项"的题目，点上第一个选项。
+
+        为什么需要：AI 给了答案（达标）但 DOM 匹配失败时，页面上就是空题，
+        提交后这题必 0 分。兜底至少不会留白。
+        """
+        try:
+            raw = self._eval(JS_FORCE_FILL, 15)
+            return json.loads(raw) if raw else {"scanned": 0, "fixed": 0}
+        except Exception as exc:  # noqa: BLE001
+            log.debug("兜底补选失败: %s", exc)
+            return {"scanned": 0, "fixed": 0}
+
     def fill_answers(self, pairs: list[dict[str, Any]], ctx: int | None = None) -> dict[str, Any]:
         """按 [{qid, letters}] 在当前页面点选答案，返回逐题结果。
 

@@ -172,9 +172,21 @@ class LaneRunner:
                     items = hw_mod.list_homeworks(player, self.cfg, course)
                 with self.lock:
                     self.hw_total += len(items)
-                for item in items:
+                try:
+                    from . import ui
+
+                    ui.set_pending("hw", len(items))
+                except Exception:  # noqa: BLE001
+                    pass
+                for idx, item in enumerate(items):
                     if self.stop.is_set():
                         return
+                    try:
+                        from . import ui
+
+                        ui.set_pending("hw", len(items) - idx)
+                    except Exception:  # noqa: BLE001
+                        pass
                     try:
                         with self.pool.focus:
                             res = hw_mod.run_homework_browser(player, self.ai, self.cfg, course, item)
@@ -214,6 +226,7 @@ class LaneRunner:
                 from . import ui
 
                 ui.task_start("doc", job.title)
+                ui.set_pending("doc", self.q_doc.qsize() + 1)
                 if job.kind == "book":
                     # 图书任务点走接口上报（README §20），不需要开浏览器
                     st = read_book(self.api, self.cfg, course, ch, job)
@@ -236,6 +249,12 @@ class LaneRunner:
                 from . import ui
 
                 ui.task_done("doc", st.ok, st.note)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                from . import ui
+
+                ui.set_pending("doc", self.q_doc.qsize())
             except Exception:  # noqa: BLE001
                 pass
             self.pool.activate_video()
@@ -291,6 +310,7 @@ class LaneRunner:
                 from . import ui
 
                 ui.task_start("quiz", ch.title)
+                ui.set_pending("quiz", self.q_quiz.qsize() + 1)
                 player = self.pool.tab("quiz")
                 with self.pool.focus:
                     player.activate()
@@ -305,6 +325,12 @@ class LaneRunner:
                 from . import ui
 
                 ui.task_done("quiz", True, ch.title)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                from . import ui
+
+                ui.set_pending("quiz", self.q_quiz.qsize())
             except Exception:  # noqa: BLE001
                 pass
             self.pool.activate_video()

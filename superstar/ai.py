@@ -188,6 +188,23 @@ class AIAnswerer:
         if allow_db:
             hit = self.db.get(q.cache_key())
             if hit:
+                # 题库里的答案是历史结果，可能是错的（或者当时的模型不如现在）。
+                # 开了复查就抽一票：和题库不一致时以复查为准，避免一条错答案被反复复用。
+                if (
+                    self.ai.verify_rounds > 0
+                    and q.qtype in ("single", "multiple", "judge")
+                    and hit.value
+                ):
+                    extra = self._ask_verify(q, 0)
+                    if extra is not None and extra.value and extra.value != hit.value:
+                        log.warning(
+                            "题库与复查不一致（%s）：题库=%r 复查=%r，采用复查",
+                            q.qid, hit.value, extra.value,
+                        )
+                        extra.question = q
+                        extra.accepted = True
+                        extra.source = "verify>db"
+                        return extra
                 hit.accepted = True
                 hit.question = q
                 log.debug("题库命中 %s -> %s", q.qid, hit.value)
