@@ -10,24 +10,22 @@
 ```bat
 克隆仓库: git clone https://github.com/Arolbr/AutoXueXiTong.git
 
-:: 0) 依赖（已装可跳过）
-pip install -r requirements.txt
+1. 首先将项目拉取到自己喜欢的位置后把 config.example.ini 这个文件的文件名修改为 config.ini
 
-:: 1) 先跑接口探针，确认能登录、能解析课程
-python -m superstar probe --dump data\dump
+2. 双击打开 config.ini 进行账号, 密码, 课程以及 AI 的 api_key 配置
 
-:: 2) 看账号下有哪些课，拿到 courseId:clazzId
-python -m superstar courses
+3. 课程配置需要遵循 courseid : clazzid 的格式
 
-:: 3) 把 ID 填进 config.ini 的 course_ids，然后演练一遍
-::    先把 [runtime] dry_run = true
-python.exe -m superstar run
+4. courseid 和 clazzid 可以浏览器中打开学习通网页版登录后点击需要刷的课程, 然后在浏览器上方的地址栏中即可找到 courseid 和 clazzid
 
-:: 4) 演练没问题，把 dry_run 改回 false，正式跑
-python -m superstar run
+5. 视频倍数档位有 16x 8x 4x 2x 默认配置是 2x 也可以自行设定更快的倍数, 但是更快的倍数更容易被服务器驳回, 经过大量测试, 2x 是最稳定的倍数, 所以默认配置是 2x
+
+6. AI 配置中有两个, 一个是 AI 版本的 AI 配置, 这是答题 AI 的配置, 不具备识图功能, 默认使用 DeepSeek 进行答题, 对于识图部分的 AI 配置又是一个独立的 AI 配置, 用于识别图片题目(例如: 图中是什么植物)
+
+7. 所有配置完成后在项目根目录双击 run.bat 即可开始  update.bat 是更新脚本, 用于拉取GitHub 的代码更新
+
+8. 以上便是基础食用方法, 更进阶的使用方法请自行向下查看文档学习
 ```
-
-双击 `run.bat` 等价于第 4 步；`run.bat probe` / `run.bat courses` 等同理。
 
 ---
 
