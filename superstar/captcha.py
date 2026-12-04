@@ -27,6 +27,17 @@ from .logger import get
 log = get("captcha")
 
 BASE = "https://mooc1.chaoxing.com"
+
+# 站点 2026-12 改版：老的 /processVerifyPng.ac 已经 404，
+# 新的验证码走 kaptcha-img（图片）+ ajaxValidate（校验）。
+NEW_IMG_PATHS = (
+    "/mooc-ans/kaptcha-img/code",
+    "/mooc-ans/verifyCode/studychapter",
+)
+NEW_VALIDATE_PATHS = (
+    "/mooc-ans/kaptcha-img/ajaxValidate",
+    "/mooc-ans/kaptcha-img/ajaxValidate2",
+)
 ROOT = Path(__file__).resolve().parents[1]
 CAPTCHA_DIR = ROOT / "data" / "captcha"
 
@@ -79,15 +90,21 @@ def recognize(img_bytes: bytes, tries: int = 2) -> str:
 def _fetch_image(session: Any, referer: str, tries: int = 3) -> bytes:
     """抓一张新的验证码图。抓不到就重试，绝不返回旧图。"""
     for i in range(tries):
-        try:
-            ir = session.get(f"{BASE}/processVerifyPng.ac?t={int(time.time() * 1000)}",
-                             referer=referer or BASE)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("取验证码图失败(%d/%d): %s", i + 1, tries, exc)
-            time.sleep(0.6)
-            continue
-        if ir.status_code == 200 and len(ir.content or b"") >= 200:
-            return ir.content
+        urls = [f"{BASE}/processVerifyPng.ac?t={int(time.time() * 1000)}"]
+        urls += [f"{BASE}{p}?t={int(time.time() * 1000)}" for p in NEW_IMG_PATHS]
+        for u in urls:
+            try:
+                ir = session.get(u, referer=referer or BASE)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("取验证码图失败(%d/%d) %s: %s", i + 1, tries, u[-30:], exc)
+                continue
+            ctype = (ir.headers.get("Content-Type") or "").lower()
+            if ir.status_code == 200 and "image" in ctype and len(ir.content or b"") >= 200:
+                if "processVerifyPng" not in u:
+                    log.debug("验证码新接口生效: %s", u[-40:])
+                return ir.content
+        time.sleep(0.6)
+        continue
         log.debug("验证码图异常(%d/%d): %s %s bytes",
                   i + 1, tries, ir.status_code, len(ir.content or b""))
         time.sleep(0.6)
@@ -226,9 +243,36 @@ def _post_code(session: Any, referer: str, code: str) -> tuple[bool, str]:
     return False, "error"
 
 
+def _post_code_new(session: Any, referer: str, code: str) -> tuple[bool, str]:
+    """新版校验接口（/mooc-ans/kaptcha-img/ajaxValidate）。"""
+    for path in NEW_VALIDATE_PATHS:
+        try:
+            r = session.post(f"{BASE}{path}", data={"code": code, "validate": code},
+                             referer=referer or BASE)
+            body = (r.text or "").strip()
+            if r.status_code == 200 and body:
+                try:
+                    data = json.loads(body)
+                except Exception:  # noqa: BLE001
+                    data = {}
+                if isinstance(data, dict):
+                    if data.get("status") is True or data.get("success") is True or data.get("result") is True:
+                        return True, "ok"
+                    if data.get("status") is False:
+                        return False, "rejected"
+                if body.lower() in ("true", "ok", "1"):
+                    return True, "ok"
+        except Exception as exc:  # noqa: BLE001
+            log.debug("新校验接口失败 %s: %s", path[-20:], exc)
+    return False, ""
+
+
 def _submit(session: Any, referer: str, code: str) -> bool:
     """兼容旧签名：只要是否通过。"""
     ok, _status = _post_code(session, referer, code)
+    if not ok:
+        ok2, st2 = _post_code_new(session, referer, code)
+        ok, _status = (ok2, st2) if ok2 or st2 else (ok, _status)
     return ok
 
 
