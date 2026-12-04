@@ -128,7 +128,8 @@ def homework_url(course: Course, item: HomeworkItem) -> str:
     )
 
 
-def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Course, item: HomeworkItem) -> QuizResult:
+def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Course, item: HomeworkItem,
+                         reviewer: Any = None) -> QuizResult:
     """打开作业页 -> 提取题目 -> AI 作答 -> 存草稿。"""
     res = QuizResult()
     if not item.work_id:
@@ -187,7 +188,7 @@ def run_homework_browser(player, answerer: AIAnswerer, cfg: Config, course: Cour
     from .vision import VisionAnswerer
 
     shots = ocr_questions(questions, player, cfg)
-    answers = answer_questions(questions, answerer, cfg, player=player, shots=shots,
+    answers = answer_questions(questions, answerer, cfg, player=player, shots=shots, reviewer=reviewer,
                                vision=VisionAnswerer(cfg))
     res.answers = answers
     res.answered = sum(1 for a in answers if a.value)

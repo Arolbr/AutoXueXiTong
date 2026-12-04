@@ -128,7 +128,8 @@ class LaneRunner:
         self.pool = TabPool(cfg, api)
 
         self.q_video: queue.Queue = queue.Queue()
-        self.q_doc: queue.Queue = queue.Queue()
+        self.q_doc: queue.Queue = queue.Queue()          # 扫描器 → 分发器
+        self.q_doc_work: queue.Queue = queue.Queue()      # 分发器 → 两个文档线程
         self.q_quiz: queue.Queue = queue.Queue()
         self.q_hw: queue.Queue = queue.Queue()
 
@@ -137,6 +138,9 @@ class LaneRunner:
         self.lock = threading.Lock()
         self.stats: dict[str, list[TaskStat]] = {}
         self.chapters: dict[str, Chapter] = {}
+        from .review import ReviewService
+
+        self.reviewer = ReviewService(ai)
         self.hw_total = 0
         self.hw_submitted = 0
         self.hw_saved = 0
@@ -189,7 +193,8 @@ class LaneRunner:
                         pass
                     try:
                         with self.pool.focus:
-                            res = hw_mod.run_homework_browser(player, self.ai, self.cfg, course, item)
+                            res = hw_mod.run_homework_browser(player, self.ai, self.cfg, course, item,
+                                                              reviewer=self.reviewer)
                     except CaptchaBlocked as exc:
                         self._block(f"作业《{item.title}》触发风控: {exc}")
                         return
@@ -216,9 +221,19 @@ class LaneRunner:
             self.pool.activate_video()
 
     # ------------------------------------------------------------------ 文档 ----
-    def _document_lane(self) -> None:
+    def _doc_dispatcher(self) -> None:
+        """只负责分派：从扫描器队列取到一条就丢给空闲的文档线程（不下载、不阅读）。"""
         while not self.stop.is_set():
             item = self.q_doc.get()
+            if item is None:
+                for _ in range(2):
+                    self.q_doc_work.put(None)
+                return
+            self.q_doc_work.put(item)
+
+    def _document_lane(self, slot: int = 1) -> None:
+        while not self.stop.is_set():
+            item = self.q_doc_work.get()
             if item is None:
                 return
             course, ch, job = item
@@ -231,7 +246,7 @@ class LaneRunner:
                     # 图书任务点走接口上报（README §20），不需要开浏览器
                     st = read_book(self.api, self.cfg, course, ch, job)
                 else:
-                    player = self.pool.tab("doc")
+                    player = self.pool.tab(f"doc{slot}")
                     player.activate()
                     if job.kind == "document":
                         st = read_document(self.api, self.cfg, course, ch, job, player=player,
@@ -272,7 +287,8 @@ class LaneRunner:
             wid = job.job_id or str((job.extra.get("card") or {}).get("workid", ""))
             if not wid:
                 continue
-            res = run_quiz_browser(player, self.api, self.ai, self.cfg, course, ch, wid, title=job.title)
+            res = run_quiz_browser(player, self.api, self.ai, self.cfg, course, ch, wid,
+                                   title=job.title, reviewer=self.reviewer)
             done.add(wid)
             self._record(ch, TaskStat(
                 kind="quiz", title=job.title,
@@ -291,7 +307,7 @@ class LaneRunner:
                 if wid and wid not in done:
                     log.info("章节《%s》发现章测 %s，作答中", ch.title[:16], wid)
                     res = run_quiz_browser(player, self.api, self.ai, self.cfg, course, ch, wid,
-                                           title=f"章节测验 {wid}", quiz_url=url)
+                                           title=f"章节测验 {wid}", quiz_url=url, reviewer=self.reviewer)
                     self._record(ch, TaskStat(
                         kind="quiz", title=f"章节测验 {wid}",
                         ok=res.accepted > 0 and res.submitted,
@@ -425,13 +441,16 @@ class LaneRunner:
         threads = [
             threading.Thread(target=self._scanner, args=(course, pending, rep, deadline),
                              name="lane-scan", daemon=True),
-            threading.Thread(target=self._document_lane, name="lane-doc", daemon=True),
+            threading.Thread(target=self._doc_dispatcher, name="lane-doc-dispatch", daemon=True),
+            threading.Thread(target=self._document_lane, args=(1,), name="lane-doc-1", daemon=True),
+            threading.Thread(target=self._document_lane, args=(2,), name="lane-doc-2", daemon=True),
             threading.Thread(target=self._quiz_lane, name="lane-quiz", daemon=True),
             threading.Thread(target=self._homework_lane, name="lane-hw", daemon=True),
         ]
+        self.reviewer.start()
         for t in threads:
             t.start()
-        log.info("并行泳道已启动：扫描 / 视频(主) / 文档 / 章测 / 作业（各自独立，不等彼此）")
+        log.info("并行泳道已启动：视频(主) / 文档×2+分发 / 章测+复查 / 作业+复查")
 
         if self.cfg.task.do_homework and (not self.only or "homework" in self.only):
             self.q_hw.put(course)
@@ -491,8 +510,9 @@ class LaneRunner:
                 q.put(None)
             for t in threads:
                 t.join(timeout=3)      # 工作线程是 daemon，最多等 3 秒
+            self.reviewer.stop()
             self.pool.close()
-            log.info("并行泳道已收工")
+            log.info("并行泳道已收工（复查 %d 题，改判 %d 题）", self.reviewer.checked, self.reviewer.changed)
 
         # ---- 汇总到课程报告 ----
         for key, stats in list(self.stats.items()):

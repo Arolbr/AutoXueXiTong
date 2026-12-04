@@ -349,6 +349,7 @@ def answer_questions(
     player: Any = None,
     shots: dict[int, str] | None = None,
     vision: Any = None,
+    reviewer: Any = None,
 ) -> list[Answer]:
     """逐题作答。
 
@@ -358,6 +359,7 @@ def answer_questions(
     """
     shots = shots or {}
     results: list[Answer] = []
+    pending: list[tuple[Answer, Any]] = []
     for idx, q in enumerate(questions, 1):
         if q.has_image:
             shot = shots.get(idx - 1, "")
@@ -385,12 +387,32 @@ def answer_questions(
             ans.source = "low-conf"
 
         results.append(ans)
+        if reviewer is not None and q.qtype in ("single", "multiple", "judge"):
+            try:
+                pending.append((ans, reviewer.check_async(q, ans)))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("提交复查失败（%s）: %s", q.qid, exc)
         flag = "✔" if ans.accepted else "✖"
         tag = " [图]" if q.has_image else ""
         log.info(
             "[%d/%d] %s%s %s -> %s  %.2f (%s)",
             idx, len(questions), flag, tag, q.stem[:40], ans.value or "跳过", ans.confidence, ans.source,
         )
+
+    # 等复查线程的结果：有改判就覆盖（做题线程已经继续做后面的题了，这里是收尾）
+    for ans, fut in pending:
+        try:
+            rev = fut.result(timeout=180)
+        except Exception:  # noqa: BLE001
+            continue
+        if rev is None or not getattr(rev, "value", ""):
+            continue
+        if rev.value != ans.value or not ans.value:
+            log.info("采纳复查（%s）：%r -> %r", ans.question.qid, ans.value or "-", rev.value)
+            ans.value = rev.value
+            ans.confidence = getattr(rev, "confidence", 0.0)
+            ans.source = "review"
+            ans.accepted = True
     return results
 
 
@@ -616,6 +638,7 @@ def run_quiz_browser(
     work_id: str,
     title: str = "",
     quiz_url: str = "",
+    reviewer: Any = None,
 ) -> QuizResult:
     """浏览器内完成章节测验：取题 -> AI 作答 -> 填 DOM ->（按配置）提交。
 
@@ -740,7 +763,7 @@ def _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
     from .vision import VisionAnswerer
 
     answers = answer_questions(questions, answerer, cfg, player=player, shots=shots,
-                               vision=VisionAnswerer(cfg))
+                               vision=VisionAnswerer(cfg), reviewer=reviewer)
     res.answers = answers
     res.answered = sum(1 for a in answers if a.value)
     res.accepted = sum(1 for a in answers if a.accepted and a.value)
