@@ -262,6 +262,7 @@ class RuntimeCfg:
     dry_run: bool = False
     # 多泳道并行：视频 / 文档+音频 / 章节测验 / 作业 各一条线程（各用一个 Chrome）
     parallel: bool = True
+    lanes_foreground: bool = True   # 非视频泳道是否允许在视频空闲时切前台
     color: bool = True
     continue_on_error: bool = True
     max_minutes_per_course: int = 90
@@ -432,6 +433,7 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
         runtime=RuntimeCfg(
             dry_run=_as_bool(r.get("dry_run"), False),
             parallel=_as_bool(r.get("parallel"), True),
+            lanes_foreground=_as_bool(r.get("lanes_foreground"), True),
             color=_as_bool(r.get("color"), True),
             continue_on_error=_as_bool(r.get("continue_on_error"), True),
             max_minutes_per_course=_as_int(r.get("max_minutes_per_course"), 90),

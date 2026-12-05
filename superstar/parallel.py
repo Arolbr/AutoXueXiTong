@@ -90,7 +90,15 @@ class TabPool:
             return p
 
     def maybe_activate(self, player) -> None:
-        """视频在播就让出前台，视频空闲时才允许别的泳道切过来。"""
+        """非视频泳道要不要切前台。
+
+        实测结论：
+        · 文档/章测/作业是 CDP 驱动的（导航 + JS 点击 + 滚动），**后台标签页也能跑**；
+        · 只有"开始播放视频"必须在前台（后台调 play() 时 currentTime 一直是 0）；
+        · 视频在播时切走会限速甚至丢元素，所以视频播放期间一律不许抢前台。
+        """
+        if not getattr(self.cfg.runtime, "lanes_foreground", True):
+            return                      # 用户选了"全部后台跑"
         if self.video_busy.is_set():
             return
         try:
