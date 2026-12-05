@@ -30,7 +30,7 @@ def _as_bool(raw: str | None, default: bool = False) -> bool:
 
 def _as_int(raw: str | None, default: int = 0) -> int:
     try:
-        return int(str(raw).strip())
+        return int(float(str(raw).strip()))   # 兼容 "27.0"，否则静默退回默认值
     except (TypeError, ValueError):
         return default
 
@@ -372,7 +372,7 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
             load_timeout=_as_int(vd.get("load_timeout"), 45),
             idle_timeout=_as_int(vd.get("idle_timeout"), 240),
             keep_open=_as_bool(vd.get("keep_open"), False),
-            concurrency=max(1, min(4, _as_int(vd.get("concurrency"), 1))),
+            concurrency=max(1, min(6, _as_int(vd.get("concurrency"), 1))),
             show_progress=_as_bool(vd.get("show_progress"), True),
         ),
         ai=AICfg(
@@ -465,3 +465,4 @@ def dump(cfg: Config) -> dict[str, Any]:
     if data["account"].get("password"):
         data["account"]["password"] = "***"
     return data
+

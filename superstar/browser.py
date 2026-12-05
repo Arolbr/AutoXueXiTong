@@ -647,15 +647,22 @@ class _ProgressLine:
     def update(self, text: str, ratio: float | None = None) -> None:
         if not self.enabled:
             return
+        self._last = text
+        # 进度数据先喂给 ui.STATE：Web 端靠它画进度条（没有仪表盘也要喂）
+        if ratio is not None:
+            try:
+                from . import ui
+
+                ui.progress("video", ratio, text)
+            except Exception:  # noqa: BLE001
+                pass
         if os.environ.get("SUPERSTAR_NO_PROGRESS"):
             return          # Web 端已有进度条，日志里不要再来一条
-        self._last = text
         try:
             from . import ui
 
-            if ui.active() and ratio is not None:
-                ui.progress("video", ratio, text)
-                return
+            if ui.active():
+                return      # 仪表盘自己在画，别再往 stdout 输出
         except Exception:  # noqa: BLE001
             pass
         try:

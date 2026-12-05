@@ -31,6 +31,8 @@ from typing import Any
 import requests
 import websocket
 
+from .control import CONTROL
+
 from .api import CaptchaBlocked, ChaoxingAPI, Chapter, Course
 from .browser import VideoPlayer
 from .config import Config
@@ -155,6 +157,7 @@ class LaneRunner:
         self.stop = threading.Event()
         self.block_msg = ""
         self.lock = threading.Lock()
+        self.video_workers = 1          # 接口模式下会 >1（见 run()）
         self.stats: dict[str, list[TaskStat]] = {}
         self.chapters: dict[str, Chapter] = {}
         from .review import ReviewService
@@ -183,6 +186,9 @@ class LaneRunner:
         from . import homework as hw_mod
 
         while not self.stop.is_set():
+            if CONTROL.is_denied("hw"):
+                log.warning("作业板块已被管理员禁用，本泳道停止")
+                return
             course = self.q_hw.get()
             if course is None:
                 return
@@ -202,7 +208,7 @@ class LaneRunner:
                 except Exception:  # noqa: BLE001
                     pass
                 for idx, item in enumerate(items):
-                    if self.stop.is_set():
+                    if self.stop.is_set() or CONTROL.is_denied("hw"):
                         return
                     try:
                         from . import ui
@@ -239,10 +245,49 @@ class LaneRunner:
                 pass
             self.pool.activate_video()
 
+    # ------------------------------------------------------------------ 视频 ----
+    def _video_worker(self, slot: int) -> None:
+        """接口模式下的额外视频泳道：只做 HTTP 上报，不碰浏览器。"""
+        while not self.stop.is_set():
+            item = self.q_video.get()
+            if item is None:
+                return
+            if CONTROL.is_denied("video"):
+                time.sleep(0.2)
+                continue
+            course, ch, job = item
+            try:
+                from . import ui
+
+                ui.task_start("video", job.title)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                st = play_video(self.api, self.cfg, course, ch, job,
+                                player=None, focus_lock=None)
+            except CaptchaBlocked as exc:
+                self._block(f"视频任务点触发风控: {exc}")
+                return
+            except Exception as exc:  # noqa: BLE001
+                st = TaskStat(kind="video", title=job.title, note=f"异常: {exc}")
+                log.warning("视频《%s》异常: %s", job.title[:24], exc)
+            self._record(ch, st)
+            try:
+                from . import ui
+
+                ui.task_done("video", st.ok, st.note)
+            except Exception:  # noqa: BLE001
+                pass
+            self.api.s.human_sleep()
+
     # ------------------------------------------------------------------ 文档 ----
     def _doc_dispatcher(self) -> None:
         """只负责分派：从扫描器队列取到一条就丢给空闲的文档线程（不下载、不阅读）。"""
         while not self.stop.is_set():
+            if CONTROL.is_denied("doc"):
+                for _ in range(2):
+                    self.q_doc_work.put(None)
+                return
             item = self.q_doc.get()
             if item is None:
                 for _ in range(2):
@@ -252,6 +297,9 @@ class LaneRunner:
 
     def _document_lane(self, slot: int = 1) -> None:
         while not self.stop.is_set():
+            if CONTROL.is_denied("doc"):
+                log.warning("文档板块已被管理员禁用，本泳道停止")
+                return
             item = self.q_doc_work.get()
             if item is None:
                 return
@@ -264,6 +312,10 @@ class LaneRunner:
                 if job.kind == "book":
                     # 图书任务点走接口上报（README §20），不需要开浏览器
                     st = read_book(self.api, self.cfg, course, ch, job)
+                elif job.kind == "audio":
+                    # 音频=听力任务点：接口模式直接上报，旧路径也不用浏览器。
+                    # 以前这里会先 tab() 开一个标签页再调用，等于白占一个 Chrome 页。
+                    st = play_audio(self.api, self.cfg, course, ch, job)
                 else:
                     player = self.pool.tab(f"doc{slot}")
                     self.pool.maybe_activate(player)
@@ -301,7 +353,7 @@ class LaneRunner:
 
         done: set[str] = set()
         for job in quiz_jobs:
-            if self.stop.is_set():
+            if self.stop.is_set() or CONTROL.is_denied("quiz"):
                 return
             wid = job.job_id or str((job.extra.get("card") or {}).get("workid", ""))
             if not wid:
@@ -337,6 +389,9 @@ class LaneRunner:
 
     def _quiz_lane(self) -> None:
         while not self.stop.is_set():
+            if CONTROL.is_denied("quiz"):
+                log.warning("章节测验板块已被管理员禁用，本泳道停止")
+                return
             item = self.q_quiz.get()
             if item is None:
                 return
@@ -430,7 +485,9 @@ class LaneRunner:
                     pass
                 self.api.s.human_sleep()
         finally:
-            self.q_video.put(None)
+            # 有几个视频消费者就发几个结束信号（接口模式下 >1）
+            for _ in range(max(1, int(getattr(self, "video_workers", 1)))):
+                self.q_video.put(None)
 
     # ------------------------------------------------------------------ 主流程 ----
     def run(self, course: Course, pending: list[Chapter], rep: Any, deadline: float | None = None) -> None:
@@ -466,10 +523,25 @@ class LaneRunner:
             threading.Thread(target=self._quiz_lane, name="lane-quiz", daemon=True),
             threading.Thread(target=self._homework_lane, name="lane-hw", daemon=True),
         ]
+        # 接口模式（engine=api/auto）没有浏览器，视频可以真正并行：
+        # 主线程 + (concurrency-1) 个视频线程，各自从 q_video 取活。
+        engine = (self.cfg.video.engine or "").strip().lower()
+        if engine in ("api", "http", "auto"):
+            self.video_workers = max(1, min(6, int(getattr(self.cfg.video, "concurrency", 1) or 1)))
+        else:
+            self.video_workers = 1
+        self.api_mode_video = engine in ("api", "http", "auto")
+        self.video_threads = []
+        for slot in range(1, self.video_workers):
+            vt = threading.Thread(target=self._video_worker, args=(slot,),
+                                  name=f"lane-video-{slot}", daemon=True)
+            self.video_threads.append(vt)
+            threads.append(vt)
         self.reviewer.start()
         for t in threads:
             t.start()
-        log.info("并行泳道已启动：视频(主) / 文档×2+分发 / 章测+复查 / 作业+复查")
+        log.info("并行泳道已启动：视频×%d / 文档×2+分发 / 章测+复查 / 作业+复查",
+                 self.video_workers)
 
         if self.cfg.task.do_homework and (not self.only or "homework" in self.only):
             self.q_hw.put(course)
@@ -480,6 +552,11 @@ class LaneRunner:
                 item = self.q_video.get()
                 if item is None:
                     break
+                if CONTROL.is_denied("video"):
+                    # 视频被禁用：把排进来的活丢掉，但本线程继续待着——
+                    # 不能 break，否则会触发 finally 的整轮收工，其它泳道也跟着停。
+                    time.sleep(0.2)
+                    continue
                 if deadline and time.time() > deadline:
                     log.warning("达到单课时间上限 %d 分钟，停止本课", self.cfg.runtime.max_minutes_per_course)
                     self.stop.set()
@@ -492,14 +569,19 @@ class LaneRunner:
                 except Exception:  # noqa: BLE001
                     pass
                 try:
-                    player = self.pool.tab("video")
-                    self.pool.video_busy.set()      # 播放期间独占前台
-                    try:
-                        player.activate()
-                        st = play_video(self.api, self.cfg, course, ch, job, player=player,
-                                        focus_lock=self.pool.focus)
-                    finally:
-                        self.pool.video_busy.clear()
+                    if getattr(self, "api_mode_video", False):
+                        # 接口模式：不占浏览器、不抢前台，纯 HTTP 上报
+                        st = play_video(self.api, self.cfg, course, ch, job,
+                                        player=None, focus_lock=None)
+                    else:
+                        player = self.pool.tab("video")
+                        self.pool.video_busy.set()      # 播放期间独占前台
+                        try:
+                            player.activate()
+                            st = play_video(self.api, self.cfg, course, ch, job, player=player,
+                                            focus_lock=self.pool.focus)
+                        finally:
+                            self.pool.video_busy.clear()
                 except CaptchaBlocked as exc:
                     self._block(f"视频任务点触发风控: {exc}")
                     break
@@ -533,6 +615,12 @@ class LaneRunner:
                 q.put(None)
             for t in threads:
                 t.join(timeout=3)      # 工作线程是 daemon，最多等 3 秒
+            # 接口模式的视频线程可能还在跑一个上百秒的任务：给它收尾的时间，
+            # 否则最后几路会被直接掐掉，服务端只留下半截进度。
+            if self.api_mode_video:
+                for t in getattr(self, "video_threads", []):
+                    if t.is_alive():
+                        t.join(timeout=300)
             self.reviewer.stop()
             self.pool.close()
             log.info("并行泳道已收工（复查 %d 题 / %d 轮，改判 %d 题，争议 %d 题）",

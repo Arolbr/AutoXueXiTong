@@ -134,8 +134,29 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
         log.info(st.note)
         return st
 
-    # 2) 浏览器真实播放（推荐）：16x 不行就逐级降速，直到服务端确认
-    if cfg.video.engine == "browser":
+    # 2) 接口模式（可选）：不播视频，直接按时间轴上报
+    #    auto = 先试接口，没通过再回落到浏览器真播
+    engine = (cfg.video.engine or "").strip().lower()
+    if engine in ("api", "http", "auto"):
+        from .videoapi import play_video_api
+
+        api_stat = None
+        try:
+            api_stat = play_video_api(api, cfg, course, chapter, job)
+        except CaptchaBlocked:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("接口模式异常: %s", exc)
+            api_stat = TaskStat(kind="video", title=job.title, note=f"接口模式异常: {exc}")
+        if api_stat is not None and api_stat.ok:
+            return api_stat
+        if engine != "auto":
+            log.warning("接口模式未通过：%s", (api_stat.note if api_stat else ""))
+            return api_stat or st
+        log.info("接口模式未通过（%s），回落到浏览器真播", (api_stat.note if api_stat else ""))
+
+    # 3) 浏览器真实播放（推荐）：16x 不行就逐级降速，直到服务端确认
+    if cfg.video.engine == "browser" or engine == "auto":
         try:
             player = player or get_player(cfg, api)
             url = api.study_url(course, chapter)
@@ -420,6 +441,27 @@ def play_audio(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
         st.note = f"[演练] 音频上报 {wait}s"
         log.info(st.note)
         return st
+
+    # 接口模式：音频和视频走同一个多媒体上报接口，只是 dtype=Audio + 音频页 Referer
+    engine = (cfg.video.engine or "").strip().lower()
+    if engine in ("api", "http", "auto") and job.object_id:
+        from .videoapi import play_video_api
+
+        api_stat = None
+        try:
+            api_stat = play_video_api(api, cfg, course, chapter, job, audio=True)
+        except CaptchaBlocked:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("音频接口模式异常: %s", exc)
+            api_stat = TaskStat(kind="audio", title=job.title, note=f"接口模式异常: {exc}")
+        if api_stat is not None and api_stat.ok:
+            return api_stat
+        if engine != "auto":
+            log.warning("音频接口模式未通过：%s", (api_stat.note if api_stat else ""))
+            return api_stat or st
+        log.info("音频接口模式未通过（%s），回落到原有上报", (api_stat.note if api_stat else ""))
+
     time.sleep(wait)
     ok = api.finish_audio(course, chapter, job, seconds=wait)
     st.ok = ok
