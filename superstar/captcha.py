@@ -28,6 +28,16 @@ log = get("captcha")
 
 BASE = "https://mooc1.chaoxing.com"
 
+# 外部（Web 桥）可以挂一个钩子接管人工输入：
+#   PROMPT_HOOK(image_bytes, attempt, timeout) -> (code, timed_out)
+# 不挂就退回控制台 input()，命令行行为完全不变。
+PROMPT_HOOK = None
+
+
+def set_prompt_hook(fn) -> None:
+    global PROMPT_HOOK
+    PROMPT_HOOK = fn
+
 # 站点 2026-12 改版：老的 /processVerifyPng.ac 已经 404，
 # 新的验证码走 kaptcha-img（图片）+ ajaxValidate（校验）。
 NEW_IMG_PATHS = (
@@ -431,8 +441,16 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
                 return False
             time.sleep(2.0)
             continue
-        p = _save_and_open(img)
-        code, timed_out = _prompt_manual(p, prompts, MANUAL_TIMEOUT)
+        if PROMPT_HOOK is not None:
+            try:
+                code, timed_out = PROMPT_HOOK(img, prompts, MANUAL_TIMEOUT)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("外部验证码钩子异常，退回控制台: %s", exc)
+                p = _save_and_open(img)
+                code, timed_out = _prompt_manual(p, prompts, MANUAL_TIMEOUT)
+        else:
+            p = _save_and_open(img)
+            code, timed_out = _prompt_manual(p, prompts, MANUAL_TIMEOUT)
         if timed_out and not code:
             timeouts += 1
             if timeouts >= 2:

@@ -171,6 +171,28 @@ JS_PAUSE_MEDIA = r"""(()=>{
   return 1;
 })()"""
 
+JS_OPEN_VIDEO_CARD = r"""(()=>{
+  const title = __TITLE__;
+  let clicked = 0;
+  function walk(doc, depth){
+    if (depth > 4) return;
+    try{
+      const cands = [...doc.querySelectorAll('a,li,div,span')].filter(e => {
+        const t = (e.innerText || '').replace(/\s+/g, ' ').trim();
+        if (!t || t.length > 60) return false;
+        if (title && t.indexOf(title) >= 0) return true;
+        return /\.mp4|视频/.test(t);
+      });
+      cands.slice(0, 3).forEach(e => { try { e.click(); clicked++; } catch (err) {} });
+      doc.querySelectorAll('iframe').forEach(f => {
+        try { if (f.contentDocument) walk(f.contentDocument, depth + 1); } catch (err) {}
+      });
+    } catch (err) {}
+  }
+  walk(document, 0);
+  return clicked;
+})()"""
+
 JS_OPEN_DOC = """(()=>{
   let clicked=0;
   const want=/文档|PDF|pdf|课件|阅读|资料/;
@@ -625,6 +647,8 @@ class _ProgressLine:
     def update(self, text: str, ratio: float | None = None) -> None:
         if not self.enabled:
             return
+        if os.environ.get("SUPERSTAR_NO_PROGRESS"):
+            return          # Web 端已有进度条，日志里不要再来一条
         self._last = text
         try:
             from . import ui
@@ -657,6 +681,10 @@ class _ProgressLine:
         except Exception:  # noqa: BLE001
             pass
         self._last = ""
+
+
+LAST_ACTIVE = None      # 最近激活的播放器（Web 桥抓截图用）
+FACE_PLAYER = None      # 检测到人脸的那张标签页，桥接层优先用它截图
 
 
 class VideoPlayer:
@@ -735,6 +763,13 @@ class VideoPlayer:
         ]
         if self.vcfg.headless:
             args.insert(1, "--headless=new")
+        # 浏览器必须和 API 走同一个出口：否则同一会话一半请求来自代理、一半来自本机，
+        # 学习通看到的"同会话双出口"，风控分反而更高。
+        _proxy = (getattr(self.cfg.network, "proxy", "") or "").strip()
+        if _proxy:
+            args.insert(1, f"--proxy-server={_proxy}")
+            args.insert(2, "--proxy-bypass-list=<-loopback>")
+            log.info("Chrome 走代理: %s", _proxy)
 
         log.info("启动浏览器 (%s)...", "headless" if self.vcfg.headless else "有窗口")
         self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -841,6 +876,46 @@ class VideoPlayer:
         except Exception:  # noqa: BLE001
             pass
 
+    def wait_face_clear(self, minutes: int = 10) -> bool:
+        """等人脸核验完成：遮罩消失 就算通过。
+
+        学习通的实人认证要在手机 App 里做，网页端只能等——所以这里轮询，
+        而不是直接判失败（大学英语就是这种课）。
+        """
+        deadline = time.time() + minutes * 60
+        ticks = 0
+        global FACE_PLAYER
+        FACE_PLAYER = self          # 记住是哪张标签页需要人脸，桥接层优先截它
+        while time.time() < deadline:
+            try:
+                if not self.page_face_required():
+                    return True
+            except Exception:  # noqa: BLE001
+                return True
+            ticks += 1
+            if ticks % 3 == 0:
+                # 每 15 秒重发一次提示：二维码/人脸页有时是异步渲染的，
+                # 第一张截图可能还没画出来，重发能让前端拿到带二维码的那张。
+                log.warning("仍在等待人脸核验（请用手机学习通扫码或完成人脸）… 第 %d 次", ticks // 3)
+            time.sleep(5)
+        return False
+
+    def screenshot_page(self, full: bool = True) -> str:
+        """整页截图（base64）。
+
+        人脸/二维码经常在可视区外或需要滚动才画出来，所以默认
+        captureBeyondViewport=True，把整页（含滚动区）一起截下来。
+        """
+        try:
+            params = {"format": "png", "fromSurface": True}
+            if full:
+                params["captureBeyondViewport"] = True
+            r = self._call("Page.captureScreenshot", params, 25)
+            return (r.get("result", {}) or {}).get("data", "") or ""
+        except Exception as exc:  # noqa: BLE001
+            log.debug("整页截图失败: %s", exc)
+            return ""
+
     def activate(self) -> None:
         """把本标签页切到前台。
 
@@ -848,6 +923,8 @@ class VideoPlayer:
         （video.play() 之后 currentTime 一直是 0，Runtime.evaluate 还会超时）。
         所以每个任务开始前先 bringToFront，启动后再让别的泳道抢焦点。
         """
+        global LAST_ACTIVE
+        LAST_ACTIVE = self
         try:
             self._send("Page.bringToFront")
             time.sleep(0.3)
@@ -1057,6 +1134,18 @@ class VideoPlayer:
                 time.sleep(1.5)
                 state = self._read(play=True, rate=rate, target=object_id, seek0=start_over)
                 vids = self._parse(state)
+                if not vids and self.page_face_required():
+                    # 人脸核验：播放器会被遮罩挡住，video 元素永远不初始化。
+                    # 这里停下来等你用手机学习通完成核验，完成后再继续。
+                    log.warning("检测到人脸核验：请在手机学习通 App 完成人脸，完成后会自动继续…")
+                    if self.wait_face_clear(minutes=10):
+                        log.info("人脸核验已通过，继续加载视频")
+                        t0 = time.time()          # 重新计时，别让人脸等待吃掉加载超时
+                        continue
+                    res.note = "人脸核验等待超时（10 分钟内未检测到完成），请手动完成后再跑"
+                    log.warning(res.note)
+                    bar.clear()
+                    return res
                 if vids and (
                     max(v.get("ready", 0) for v in vids) >= 2
                     or any((v.get("d") or 0) > 0 for v in vids)   # 有 duration 说明元数据已就绪
@@ -1068,6 +1157,25 @@ class VideoPlayer:
             if _held:
                 focus_lock.release()
                 _held = False
+        if not found:
+            # 本节第一页可能默认显示 pptx/图片，video 元素要点了卡片才出现。
+            # 这里再试一次：按标题/「视频」找目录项点开，然后重新等 20 秒。
+            try:
+                clicked = self._eval(JS_OPEN_VIDEO_CARD.replace("__TITLE__", json.dumps((title or "")[:24])), 8)
+                if clicked:
+                    log.info("视频页没出现 video，已点击视频卡片，重新等待加载（点击 %s 次）", clicked)
+                    t1 = time.time()
+                    while time.time() - t1 < 20:
+                        time.sleep(1.5)
+                        state = self._read(play=True, rate=rate, target=object_id, seek0=start_over)
+                        vids = self._parse(state)
+                        if vids and (max(v.get("ready", 0) for v in vids) >= 2
+                                     or any((v.get("d") or 0) > 0 for v in vids)):
+                            found = True
+                            break
+            except Exception as exc:  # noqa: BLE001
+                log.debug("点击视频卡片失败: %s", exc)
+
         if not found:
             bar.clear()
             if self.page_face_required():

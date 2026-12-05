@@ -65,6 +65,7 @@ class Login:
         }.get(mode, [self._fanyalogin, self._api_login])
 
         last_err: Exception | None = None
+        last_msg = ""
         for fn in strategies:
             try:
                 log.info("尝试登录方式: %s", fn.__name__)
@@ -73,15 +74,21 @@ class Login:
                         self.s.save_cookies()
                         return self.result
                     log.warning("%s 未拿到有效会话", fn.__name__)
+                    last_msg = last_msg or f"{fn.__name__} 未拿到有效会话"
             except LoginError as exc:
                 last_err = exc
+                last_msg = str(exc) or last_msg
                 log.warning("%s 失败: %s", fn.__name__, exc)
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
+                last_msg = str(exc) or last_msg
                 log.warning("%s 异常: %s", fn.__name__, exc)
             time.sleep(random.uniform(1.0, 2.5))
 
-        raise LoginError(f"登录失败: {last_err}")
+        # 把真实原因带出来：以前 last_err 为空时只会显示 “登录失败: None”，
+        # 完全看不出是密码错、要验证码、还是被风控。
+        reason = last_msg or (str(last_err) if last_err else "") or "账号或密码不正确（学习通未返回原因）"
+        raise LoginError(f"登录失败: {reason}")
 
     # ------------------------------------------------------------------ 预请求 ----
     def _prime(self) -> None:
@@ -293,7 +300,7 @@ class Login:
 
             # 2) 人工输入（120 秒超时，不会挂死）
             try:
-                from .captcha import _normalize_code, _prompt_manual, _save_and_open
+                from .captcha import PROMPT_HOOK, _normalize_code, _prompt_manual, _save_and_open
 
                 if not (sys.stdin and sys.stdin.isatty()):
                     log.error("当前不是交互式终端，无法手动输入登录验证码；请在命令行窗口里运行")
