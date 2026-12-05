@@ -171,7 +171,7 @@ class Runner:
             deadline = t0 + self.cfg.runtime.max_minutes_per_course * 60
 
         parallel = bool(getattr(self.cfg.runtime, "parallel", False))
-        n = max(1, min(4, self.cfg.video.concurrency))
+        n = max(1, min(6, self.cfg.video.concurrency))
         pending = [
             ch for ch in chapters
             if not (self.cfg.task.skip_finished and ch.finished)
@@ -181,8 +181,12 @@ class Runner:
             log.info("跳过 %d 个已完成章节", skipped)
 
         if parallel:
+            engine = (self.cfg.video.engine or "").strip().lower()
             if n > 1:
-                log.info("并行模式下视频固定 1 路（[video] concurrency 不生效）")
+                if engine in ("api", "http", "auto"):
+                    log.info("视频并发：%d 路（接口模式，不占浏览器）", n)
+                else:
+                    log.info("浏览器真播模式下视频固定 1 路（[video] concurrency 不生效）")
             from .parallel import LaneRunner
 
             LaneRunner(self.api, self.ai, self.cfg, self.only).run(course, pending, rep, deadline)

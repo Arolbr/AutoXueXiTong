@@ -111,6 +111,16 @@ def _report(api: Any, course: Any, job: Any, dtoken: str, uid: str,
     return False, resp.status_code
 
 
+def _ui_progress(ratio: float, text: str) -> None:
+    """把进度喂给 UI（网页里的泳道进度条就是靠它动的）。"""
+    try:
+        from . import ui
+
+        ui.progress("video", ratio, text)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def play_video_api(api: Any, cfg: Any, course: Any, chapter: Any, job: Any,
                    audio: bool = False):
     """接口模式刷一个视频/音频任务点。"""
@@ -161,7 +171,12 @@ def play_video_api(api: Any, cfg: Any, course: Any, chapter: Any, job: Any,
             log.warning("瞬移尝试异常（继续按时间轴上报）: %s", exc)
 
     # 2) 按时间轴逐步上报
-    speed = max(1.0, float(getattr(cfg.video, "playback_rate", 2.0) or 1.0))
+    #    接口模式固定按真实时间（1.0x）推进：服务端会对比"上报间隔"和"进度增量"，
+    #    2x 以上经常被判成异常、进度不认（参考实现默认也是 1x）。
+    wanted = max(1.0, float(getattr(cfg.video, "playback_rate", 2.0) or 1.0))
+    speed = 1.0
+    if wanted > 1.0:
+        log.info("接口模式按 1.0x 上报（配置的 %sx 只对浏览器模式生效）", wanted)
     # 起始进度以服务端为准（任务点快照里的 playTime 经常是 0，不能信）
     play_time = 0.0
     try:
@@ -172,8 +187,10 @@ def play_video_api(api: Any, cfg: Any, course: Any, chapter: Any, job: Any,
 
     if play_time >= duration:
         # 进度已满但服务端不认：多半是人脸核验 / 异常标记，接口模式救不回来
-        st.note = f"进度已满({int(play_time)}s)但服务端未认，可能需要浏览器真播"
+        st.note = ("进度已满但服务端未判通过（常见于之前被快进上报过的视频），"
+                   "接口模式无法补救；engine=auto 时会自动改用浏览器真播")
         log.warning("%s: %s", job.title[:26], st.note)
+        _ui_progress(1.0, "进度满但未通过")
         return st
 
     last_logged = 0.0
@@ -186,25 +203,34 @@ def play_video_api(api: Any, cfg: Any, course: Any, chapter: Any, job: Any,
 
     log.info("接口模式开始: %s（%ss，已播 %ss，%sx）",
              job.title[:28], duration, int(play_time), speed)
+    last_ui = 0.0
     while play_time < duration:
         attempts += 1
         if time.time() > deadline:
-            st.note = "接口上报超时"
+            st.note = f"接口上报超时（{int(play_time)}/{duration}s，服务端未认可进度）"
+            _ui_progress(play_time / duration, st.note)
             return st
         if play_time - last_logged >= next_wait:
             passed, code = _report(api, course, job, dtoken, uid, int(play_time), duration, 3, other, raw, audio)
             if passed:
                 st.ok = True
                 st.note = "接口上报完成"
+                _ui_progress(1.0, "完成")
                 log.info("接口模式完成: %s", job.title[:28])
                 return st
             if code == 403:
                 raise CaptchaBlocked(f"接口上报 403: {job.title[:24]}")
             last_logged = play_time
             next_wait = random.uniform(30, 90)
+            _ui_progress(play_time / duration, f"{int(play_time)}/{duration}s")
         dt = (time.time() - last_iter) * speed
         last_iter = time.time()
         play_time = min(float(duration), play_time + dt)
+        # 进度条要实时：每 0.3 秒喂一次（上报是 30~90 秒一次，只靠它进度条会卡住不动）
+        now_ts = time.time()
+        if now_ts - last_ui >= 0.3:
+            last_ui = now_ts
+            _ui_progress(play_time / duration, f"{int(play_time)}/{duration}s")
 
     # 3) 补一枪：到点了但服务端还没认
     for _ in range(3):
@@ -212,11 +238,13 @@ def play_video_api(api: Any, cfg: Any, course: Any, chapter: Any, job: Any,
         if passed:
             st.ok = True
             st.note = "接口上报完成（末尾补报）"
+            _ui_progress(1.0, "完成")
             return st
         if code == 403:
             raise CaptchaBlocked(f"接口上报 403: {job.title[:24]}")
         time.sleep(2)
 
     st.note = "上报到时长上限，服务端仍未认"
+    _ui_progress(0.0, st.note)
     return st
 

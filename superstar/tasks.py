@@ -96,6 +96,22 @@ class ChapterResult:
 
 
 # ====================================================================== 视频 ====
+
+# 两种模式都没过、需要用户自己动手的视频。任务结束时由 bridge 一次性推给前端弹窗。
+MANUAL_QUEUE: list[dict[str, str]] = []
+
+
+def _record_manual(course: Any, chapter: Any, job: Any, reason: str = "") -> None:
+    try:
+        MANUAL_QUEUE.append({
+            "course": str(getattr(course, "title", "") or ""),
+            "chapter": str(getattr(chapter, "title", "") or ""),
+            "title": str(getattr(job, "title", "") or ""),
+            "reason": reason,
+        })
+    except Exception:  # noqa: BLE001
+        pass
+
 def _solve_captcha(api: ChaoxingAPI, referer: str, player: Any = None) -> bool:
     """过学习通 9010 验证码（ddddocr 自动识别 + 人工兜底）。返回是否已通过。"""
     try:
@@ -135,25 +151,30 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
         return st
 
     # 2) 接口模式（可选）：不播视频，直接按时间轴上报
-    #    auto = 先试接口，没通过再回落到浏览器真播
+    #    降级顺序：接口 1 轮 → 接口第 2 轮 → 浏览器 1.0x → 记入"请手动播放"清单
     engine = (cfg.video.engine or "").strip().lower()
     if engine in ("api", "http", "auto"):
         from .videoapi import play_video_api
 
         api_stat = None
-        try:
-            api_stat = play_video_api(api, cfg, course, chapter, job)
-        except CaptchaBlocked:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.warning("接口模式异常: %s", exc)
-            api_stat = TaskStat(kind="video", title=job.title, note=f"接口模式异常: {exc}")
-        if api_stat is not None and api_stat.ok:
-            return api_stat
+        rounds = 2 if engine == "auto" else 1
+        for attempt in range(1, rounds + 1):
+            try:
+                api_stat = play_video_api(api, cfg, course, chapter, job)
+            except CaptchaBlocked:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("接口模式异常（第 %d 轮）: %s", attempt, exc)
+                api_stat = TaskStat(kind="video", title=job.title, note=f"接口模式异常: {exc}")
+            if api_stat is not None and api_stat.ok:
+                return api_stat
+            if attempt < rounds:
+                log.info("接口模式第 %d 轮未通过（%s），再试一轮",
+                         attempt, api_stat.note if api_stat else "未知原因")
         if engine != "auto":
             log.warning("接口模式未通过：%s", (api_stat.note if api_stat else ""))
             return api_stat or st
-        log.info("接口模式未通过（%s），回落到浏览器真播", (api_stat.note if api_stat else ""))
+        log.info("接口两轮都没通过，改用浏览器 1.0x 播放：%s", job.title[:26])
 
     # 3) 浏览器真实播放（推荐）：16x 不行就逐级降速，直到服务端确认
     if cfg.video.engine == "browser" or engine == "auto":
@@ -178,6 +199,9 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                 log.debug("study 页预检失败（忽略）: %s", exc)
 
             base_rate = max(1.0, float(cfg.video.playback_rate))
+            if engine == "auto":
+                # 从接口模式回落过来的，一律 1.0x 真播：倍速反而更容易被服务端判异常
+                base_rate = 1.0
             if cfg.video.concurrency > 1:
                 # 并发时带宽和 GPU 解码都要对半分，单路倍速必须相应下调，
                 # 否则两路互相拖到 1.25x，总吞吐反而远低于单路。
@@ -308,6 +332,10 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
             st.ok = False
             st.note = (last_res.note if last_res else "") + "；" + (stop_reason or "所有倍速都未获服务端确认")
             log.warning("视频任务点 %s 未通过：%s", job.title[:30], st.note)
+            if engine == "auto":
+                # api 两轮 + browser 1.0x 都没过，交给用户自己播
+                _record_manual(course, chapter, job, st.note)
+                log.warning("《%s》双模式均未通过，已记入「请手动播放」清单", job.title[:26])
             return st
         except Exception as exc:  # noqa: BLE001
             log.warning("浏览器播放失败，回退 requests 上报: %s", exc)
@@ -338,6 +366,8 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
     if not st.ok:
         st.ok = played >= total
         st.note = f"进度 {played}/{total}s" + ("" if st.ok else "（未确认通过）")
+    if not st.ok and engine in ("api", "http", "auto"):
+        _record_manual(course, chapter, job, st.note)
     log.info("视频任务点 %s: %s", job.title[:30], st.note)
     return st
 

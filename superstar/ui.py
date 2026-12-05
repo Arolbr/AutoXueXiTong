@@ -97,10 +97,33 @@ def set_pending(lane: str, n: int) -> None:
         st = STATE.lanes.get(lane)
         if st is not None:
             st["pending"] = int(n)
+        _bump_locked(lane)
+
+
+def _bump_locked(lane: str) -> None:
+    """按 已完成 /(已完成+失败+待办) 重算泳道整体进度（调用方需持锁）。"""
+    st = STATE.lanes.get(lane)
+    if st is None:
+        return
+    d = int(st.get("done") or 0)
+    f = int(st.get("fail") or 0)
+    p = int(st.get("pending") or 0)
+    total = d + f + max(0, p)
+    st["ratio"] = min(1.0, d / total) if total else 0.0
+
+
+def bump_ratio(lane: str) -> None:
+    """文档/测验/作业这类"一条条做"的泳道：用整体完成度当进度条。
+
+    视频泳道不用它——视频的 ratio 是"当前这个视频播到哪了"，由 progress() 直接给。
+    """
+    with STATE.lock:
+        _bump_locked(lane)
 
 
 def task_start(lane: str, title: str) -> None:
-    update(lane, title=title[:38], detail="进行中", active=True, ratio=0.0)
+    # 不重置 ratio：一条条做的泳道要保留整体完成度，视频泳道由 progress() 负责
+    update(lane, title=title[:38], detail="进行中", active=True)
 
 
 def progress(lane: str, ratio: float, text: str) -> None:
@@ -122,8 +145,12 @@ def task_done(lane: str, ok: bool = True, detail: str = "") -> None:
         else:
             st["fail"] += 1
         st["active"] = False
-        st["ratio"] = 0.0
         st["detail"] = detail[:46]
+        # 文档/测验/作业：完成一条就推进整体进度条；视频泳道由 progress() 管
+        if lane in ("doc", "quiz", "hw"):
+            _bump_locked(lane)
+        else:
+            st["ratio"] = 0.0
 
 
 def push_log(line: str) -> None:

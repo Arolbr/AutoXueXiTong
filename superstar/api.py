@@ -928,22 +928,29 @@ class ChaoxingAPI:
 
     # ------------------------------------------------------------------ 文档 ----
     def finish_document(self, course: Course, chapter: Chapter, job: Job) -> bool:
-        params = self._params(
-            jobid=job.job_id,
-            knowledgeid=chapter.knowledge_id,
-            courseid=course.course_id,
-            clazzid=course.clazz_id,
-            jtoken=job.dtoken,
-            enc=chapter.enc or "",
-            personId=course.person_id or self.person_id,
-        )
+        """文档任务点：打开一次即算完成，服务端按 HTTP 200 判定。
+
+        jtoken 必须取任务点原始字段（raw.jtoken），不是视频那个 dtoken；
+        另外带上 _dc 时间戳——少了它服务端会返回非 JSON，看起来像"上报未确认"。
+        """
+        raw = (job.extra or {}).get("raw") or {}
+        jtoken = str(raw.get("jtoken") or job.dtoken or "")
+        params = {
+            "jobid": job.job_id,
+            "knowledgeid": chapter.knowledge_id,
+            "courseid": course.course_id,
+            "clazzid": course.clazz_id,
+            "jtoken": jtoken,
+            "_dc": int(time.time() * 1000),
+        }
         try:
-            js = self.s.get_json(ep.JOB_DOCUMENT, params=params, referer=ep.MOOC1 + "/")
+            r = self.s.get(ep.JOB_DOCUMENT, params=params, referer=ep.MOOC1 + "/")
         except Exception as exc:  # noqa: BLE001
             log.warning("文档任务点上报异常: %s", exc)
             return False
-        ok = bool(isinstance(js, dict) and (js.get("success") or js.get("status") or js.get("isPassed")))
-        log.debug("文档任务点 %s -> %s", job.title, js)
+        ok = r.status_code == 200
+        log.info("文档任务点 %s -> HTTP %s%s", job.title[:26], r.status_code,
+                 "" if ok else f"（{(r.text or '')[:80]}）")
         return ok
 
     def finish_audio(self, course: Course, chapter: Chapter, job: Job, seconds: int) -> bool:

@@ -260,6 +260,7 @@ class LaneRunner:
                 from . import ui
 
                 ui.task_start("video", job.title)
+                ui.set_pending("video", self.q_video.qsize() + 1)
             except Exception:  # noqa: BLE001
                 pass
             try:
@@ -308,7 +309,7 @@ class LaneRunner:
                 from . import ui
 
                 ui.task_start("doc", job.title)
-                ui.set_pending("doc", self.q_doc.qsize() + 1)
+                ui.set_pending("doc", self.q_doc_work.qsize() + 1)   # 任务点级别，和 done 同单位
                 if job.kind == "book":
                     # 图书任务点走接口上报（README §20），不需要开浏览器
                     st = read_book(self.api, self.cfg, course, ch, job)
@@ -340,7 +341,7 @@ class LaneRunner:
             try:
                 from . import ui
 
-                ui.set_pending("doc", self.q_doc.qsize())
+                ui.set_pending("doc", self.q_doc_work.qsize())
             except Exception:  # noqa: BLE001
                 pass
             self.pool.activate_video()
@@ -566,6 +567,7 @@ class LaneRunner:
                     from . import ui
 
                     ui.task_start("video", job.title)
+                    ui.set_pending("video", self.q_video.qsize() + 1)
                 except Exception:  # noqa: BLE001
                     pass
                 try:
