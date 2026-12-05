@@ -243,14 +243,36 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                             played_now // 1000, total, job.title[:24],
                         )
                         continue
+                    # 满进度/零进度都可能只是风控把播放页顶掉了：先确认页面上是什么
+                    try:
+                        if player is not None and player.page_blocked():
+                            raise CaptchaBlocked("播放页被风控拦住，播放会话作废")
+                    except NameError:
+                        pass
+
                     stop_reason = (
                         f"服务端已记录 {played_now / 1000:.0f}/{total:.0f}s（满进度）、"
                         "且已用 1x 真播仍未通过，疑似人脸核验/异常标记，已停止"
                     )
                     log.warning("视频任务点 %s：%s", job.title[:30], stop_reason)
                     break
-                # 播了一遍服务端一点新进度都没记 → 会话被判无效，降速重播也没用
+                # 播了一遍服务端一点新进度都没记 → 多半是风控把播放页顶掉了。
+                # 先确认页面状态：被拦就抛 CaptchaBlocked（整轮停），别在这儿假装"判无效"。
                 if played_now <= played_before:
+                    try:
+                        if player is not None and player.page_blocked():
+                            raise CaptchaBlocked(
+                                "视频播放期间被风控拦截（页面已跳验证页），本次播放作废"
+                            )
+                    except CaptchaBlocked:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if res.note and "元素消失" in res.note:
+                        log.warning(
+                            "视频 %s 播放期间 DOM 里的 <video> 消失，通常是播放页被跳转或播放器重建；"
+                            "建议降低并发/减少同账号窗口数后重试", job.title[:26],
+                        )
                     stop_reason = (
                         f"服务端没有记录到新进度（仍为 {played_now / 1000:.0f}s），"
                         "播放会话可能被判无效，已停止重播"

@@ -57,6 +57,8 @@ class TabPool:
         self._lock = threading.RLock()
         # 启动焦点锁：同一时刻只允许一条泳道“开始新任务”
         self.focus = threading.Lock()
+        # 视频正在播放时置位：其它泳道不要 activate，否则视频被切到后台会被限速甚至丢元素
+        self.video_busy = threading.Event()
         self._host: VideoPlayer | None = None
         self._tabs: dict[str, VideoPlayer] = {}
 
@@ -86,6 +88,15 @@ class TabPool:
             if name != "video":
                 self.activate_video()   # 新建标签页会抢焦点，立刻还给视频
             return p
+
+    def maybe_activate(self, player) -> None:
+        """视频在播就让出前台，视频空闲时才允许别的泳道切过来。"""
+        if self.video_busy.is_set():
+            return
+        try:
+            player.activate()
+        except Exception:  # noqa: BLE001
+            pass
 
     def activate_video(self) -> None:
         """把前台还给视频标签页。
@@ -247,7 +258,7 @@ class LaneRunner:
                     st = read_book(self.api, self.cfg, course, ch, job)
                 else:
                     player = self.pool.tab(f"doc{slot}")
-                    player.activate()
+                    self.pool.maybe_activate(player)
                     if job.kind == "document":
                         st = read_document(self.api, self.cfg, course, ch, job, player=player,
                                            focus_lock=self.pool.focus)
@@ -329,7 +340,7 @@ class LaneRunner:
                 ui.set_pending("quiz", self.q_quiz.qsize() + 1)
                 player = self.pool.tab("quiz")
                 with self.pool.focus:
-                    player.activate()
+                    self.pool.maybe_activate(player)
                     self._quiz_work(player, course, ch, quiz_jobs)
             except CaptchaBlocked as exc:
                 self._block(f"章节测验触发风控: {exc}")
@@ -474,9 +485,13 @@ class LaneRunner:
                     pass
                 try:
                     player = self.pool.tab("video")
-                    player.activate()
-                    st = play_video(self.api, self.cfg, course, ch, job, player=player,
-                                    focus_lock=self.pool.focus)
+                    self.pool.video_busy.set()      # 播放期间独占前台
+                    try:
+                        player.activate()
+                        st = play_video(self.api, self.cfg, course, ch, job, player=player,
+                                        focus_lock=self.pool.focus)
+                    finally:
+                        self.pool.video_busy.clear()
                 except CaptchaBlocked as exc:
                     self._block(f"视频任务点触发风控: {exc}")
                     break
