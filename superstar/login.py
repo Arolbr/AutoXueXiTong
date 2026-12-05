@@ -36,6 +36,9 @@ class Login:
         self.cfg = cfg
         self.result: dict[str, Any] = {}
         self._captcha_rounds = 0   # 验证码最多折腾 2 轮，避免无限递归
+        # 学习通自己给出的失败原因（msg 等），或会话校验失败的具体原因。
+        # 抛错时优先用它，别只丢一句「未拿到有效会话」让用户猜。
+        self.last_reason = ""
 
     # ------------------------------------------------------------------ 主流程 ----
     def run(self, force: bool = False) -> dict[str, Any]:
@@ -65,7 +68,7 @@ class Login:
         }.get(mode, [self._fanyalogin, self._api_login])
 
         last_err: Exception | None = None
-        last_msg = ""
+        fails: list[str] = []
         for fn in strategies:
             try:
                 log.info("尝试登录方式: %s", fn.__name__)
@@ -73,21 +76,29 @@ class Login:
                     if self._verify():
                         self.s.save_cookies()
                         return self.result
-                    log.warning("%s 未拿到有效会话", fn.__name__)
-                    last_msg = last_msg or f"{fn.__name__} 未拿到有效会话"
+                    hint = self._result_text() or self.last_reason
+                    fails.append(f"{fn.__name__} 未拿到有效会话" + (f"（{hint}）" if hint else ""))
+                    log.warning("%s 未拿到有效会话（%s）", fn.__name__, hint or "学习通无返回内容")
+                else:
+                    fails.append(self.last_reason or f"{fn.__name__} 返回失败（学习通未给原因）")
             except LoginError as exc:
                 last_err = exc
-                last_msg = str(exc) or last_msg
+                fails.append(str(exc) or f"{fn.__name__} 登录失败")
                 log.warning("%s 失败: %s", fn.__name__, exc)
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
-                last_msg = str(exc) or last_msg
+                fails.append(str(exc) or f"{fn.__name__} 异常")
                 log.warning("%s 异常: %s", fn.__name__, exc)
             time.sleep(random.uniform(1.0, 2.5))
 
-        # 把真实原因带出来：以前 last_err 为空时只会显示 “登录失败: None”，
-        # 完全看不出是密码错、要验证码、还是被风控。
-        reason = last_msg or (str(last_err) if last_err else "") or "账号或密码不正确（学习通未返回原因）"
+        # 把每种登录方式的真实原因都带出来（学习通的原话优先），
+        # 别再只给一句「未拿到有效会话」让用户猜是密码错还是被风控。
+        seen: list[str] = []
+        for f in fails:
+            if f and f not in seen:
+                seen.append(f)
+        reason = "；".join(seen) or (str(last_err) if last_err else "") or \
+            "账号或密码不正确（学习通未返回原因）"
         raise LoginError(f"登录失败: {reason}")
 
     # ------------------------------------------------------------------ 预请求 ----
@@ -130,11 +141,12 @@ class Login:
             js = r.json()
         except ValueError:
             log.debug("fanyalogin 非 JSON: %s", (r.text or "")[:200])
+            self.last_reason = f"fanyalogin 返回非 JSON（HTTP {r.status_code}）"
             return False
 
         self.result = js if isinstance(js, dict) else {}
         status = bool(self.result.get("status"))
-        msg = str(self.result.get("msg") or self.result.get("message") or "")
+        msg = str(self.result.get("msg") or self.result.get("msg2") or self.result.get("message") or "")
 
         if status:
             log.info("fanyalogin 通过: %s", msg or "验证通过")
@@ -142,6 +154,7 @@ class Login:
         if "验证码" in msg:
             if self._captcha_rounds >= 2:
                 log.warning("验证码已试了 2 轮仍不通过，放弃本次登录")
+                self.last_reason = "验证码连续 2 轮未通过"
                 return False
             self._captcha_rounds += 1
             # 第一轮先让机器识别，第二轮直接让人输入
@@ -149,6 +162,7 @@ class Login:
             if code:
                 return self._fanyalogin(captcha=code)
         log.warning("fanyalogin 返回失败: %s", msg or self.result)
+        self.last_reason = msg or self._result_text() or "fanyalogin 返回失败（学习通未给 msg）"
         return False
 
     # ------------------------------------------------------------------ 方式2 ----
@@ -164,13 +178,14 @@ class Login:
         try:
             js = r.json()
         except ValueError:
+            self.last_reason = f"api_login 返回非 JSON（HTTP {r.status_code}）"
             return False
         self.result = js if isinstance(js, dict) else {}
         ok = bool(self.result.get("result") or self.result.get("status"))
         if ok:
             log.info("api_login 通过")
             return True
-        msg = str(self.result.get("msg") or self.result.get("message") or self.result)
+        msg = str(self.result.get("msg") or self.result.get("msg2") or self.result.get("message") or self.result)
         if "验证码" in msg:
             code = self._solve_captcha(required=True)
             if code:
@@ -179,7 +194,23 @@ class Login:
                 if isinstance(js, dict) and (js.get("result") or js.get("status")):
                     return True
         log.warning("api_login 返回失败: %s", msg)
+        self.last_reason = msg or self._result_text() or "api_login 返回失败（学习通未给 msg）"
         return False
+
+    def _result_text(self, limit: int = 160) -> str:
+        """把学习通返回里最有信息量的那一截抠出来，给用户看。"""
+        if not self.result:
+            return ""
+        for key in ("msg", "msg2", "msg1", "message", "errmsg", "error", "msgText"):
+            v = self.result.get(key)
+            if v:
+                return str(v)[:limit]
+        bits = [f"{k}={self.result[k]}" for k in ("status", "result", "code") if k in self.result]
+        if bits:
+            return "，".join(bits)[:limit]
+        import json as _json
+
+        return _json.dumps(self.result, ensure_ascii=False)[:limit]
 
     # ------------------------------------------------------------------ cookie 导入 ----
     def import_cookie(self, raw: str) -> bool:
@@ -217,10 +248,12 @@ class Login:
     # ------------------------------------------------------------------ 验证 ----
     def _verify(self) -> bool:
         if not self.s.uid:
+            self.last_reason = self.last_reason or "登录接口返回成功，但没有拿到 _uid（会话未建立）"
             return False
         try:
             r = self.s.get(ep.HOME, referer=ep.ICHAOXING + "/", allow_redirects=True)
             if "passport2.chaoxing.com/login" in (r.url or ""):
+                self.last_reason = self.last_reason or "访问首页被跳回登录页（会话无效）"
                 return False
             info = self._fetch_userinfo()
             if info:
@@ -233,6 +266,7 @@ class Login:
             return True
         except Exception as exc:  # noqa: BLE001
             log.debug("会话校验异常: %s", exc)
+            self.last_reason = self.last_reason or f"会话校验异常: {exc}"
             return False
 
     def _fetch_userinfo(self) -> dict[str, Any]:
