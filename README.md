@@ -3,6 +3,8 @@
 自动完成学习通的**课程任务点（视频/文档/音频）、章节测验、作业**。
 所有可变参数集中在 **`config.ini`**，改配置不用动代码。因为**`config.ini`**包含敏感信息, 所以我只上传了**`config.example.ini`** **如果遇到问题请在Github提交Issues, 提交Issues时请描述清楚问题并且附带日志以便处理** 
 
+#### 网页端已开源, 地址: [Arolbr/AutoXueXiTongWeb: 配合另一个项目(AutoXueXiTong)的一个网页端控制台, 包括前后端](https://github.com/Arolbr/AutoXueXiTongWeb)
+
 ---
 
 ## 1. 快速开始(配置文件是config.ini, 项目拉取后请将config.example.ini修改为config.ini)

@@ -183,7 +183,7 @@ JS_OPEN_VIDEO_CARD = r"""(()=>{
         if (title && t.indexOf(title) >= 0) return true;
         return /\.mp4|视频/.test(t);
       });
-      cands.slice(0, 3).forEach(e => { try { e.click(); clicked++; } catch (err) {} });
+      cands.slice(0, 2).forEach(e => { try { e.click(); clicked++; } catch (err) {} });
       doc.querySelectorAll('iframe').forEach(f => {
         try { if (f.contentDocument) walk(f.contentDocument, depth + 1); } catch (err) {}
       });
@@ -1168,6 +1168,11 @@ class VideoPlayer:
             # 本节第一页可能默认显示 pptx/图片，video 元素要点了卡片才出现。
             # 这里再试一次：按标题/「视频」找目录项点开，然后重新等 20 秒。
             try:
+                if self.page_blocked():
+                    res.note = "页面被风控拦到验证页（需要先过验证码）"
+                    log.warning(res.note)
+                    bar.clear()
+                    return res
                 clicked = self._eval(JS_OPEN_VIDEO_CARD.replace("__TITLE__", json.dumps((title or "")[:24])), 8)
                 if clicked:
                     log.info("视频页没出现 video，已点击视频卡片，重新等待加载（点击 %s 次）", clicked)

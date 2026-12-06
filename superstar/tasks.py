@@ -261,6 +261,16 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
                         )
                     time.sleep(2)
                     res = _play_once(rate, start_over=True)
+                    # 解完验证码还是被拦 → 账号已被风控，整轮停下，别在阶梯里空转
+                    try:
+                        if not res.ok and player is not None and player.page_blocked():
+                            raise CaptchaBlocked(
+                                "验证码已处理但播放页仍在风控页，账号被限制，本轮停止"
+                            )
+                    except CaptchaBlocked:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
                 last_res = res
                 passed_now, played_now = api.video_state(course, chapter, job)
                 if not passed_now:

@@ -7,6 +7,7 @@ from __future__ import annotations
 import configparser
 import os
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from typing import Any
 
@@ -161,7 +162,8 @@ class VideoCfg:
     headless: bool = True
     playback_rate: float = 1.5
     chrome_path: str = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-    profile_dir: Path = field(default_factory=lambda: ROOT / "data/chrome-profile")
+    profile_dir: Path = field(default_factory=lambda: ROOT / "data" /
+        os.environ.get("SUPERSTAR_PROFILE", "chrome-profile"))   # 每个任务一个目录，便于精确回收
     port: int = 9340
     load_timeout: int = 45
     idle_timeout: int = 240
