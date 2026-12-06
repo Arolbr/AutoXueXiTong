@@ -405,17 +405,40 @@ class LaneRunner:
                 player = self.pool.tab("quiz")
                 with self.pool.focus:
                     self.pool.maybe_activate(player)
-                    self._quiz_work(player, course, ch, quiz_jobs)
+                    # 看门狗：单章测验最多跑 N 分钟，卡住就判失败，别让整轮任务挂着
+                    import concurrent.futures as _fut
+
+                    limit = getattr(self.cfg.runtime, "quiz_timeout", 600) or 600
+                    with _fut.ThreadPoolExecutor(max_workers=1) as pool:
+                        fut = pool.submit(self._quiz_work, player, course, ch, quiz_jobs)
+                        try:
+                            fut.result(timeout=limit)
+                        except _fut.TimeoutError:
+                            self._record(ch, TaskStat(
+                                kind="quiz", title=f"章节测验 {ch.title[:12]}", ok=False,
+                                note=f"超时（>{limit}s）未完成，已跳过"))
+                            log.warning("章节《%s》测验超时（>%d 秒），已跳过",
+                                        ch.title[:20], limit)
+                            pool.shutdown(wait=False)
+                            raise TimeoutError("quiz timeout")
             except CaptchaBlocked as exc:
                 self._block(f"章节测验触发风控: {exc}")
                 return
             except Exception as exc:  # noqa: BLE001
-                self._record(ch, TaskStat(kind="quiz", title=f"章节测验 {ch.title[:12]}", note=f"异常: {exc}"))
-                log.warning("章节《%s》测验异常: %s", ch.title[:20], exc)
+                import traceback
+
+                detail = (str(exc) or type(exc).__name__)
+                tail = traceback.format_exc().strip().splitlines()[-3:]
+                self._record(ch, TaskStat(kind="quiz", title=f"章节测验 {ch.title[:12]}",
+                                          ok=False, note=f"异常: {detail}"))
+                log.warning("章节《%s》测验异常: %s: %s", ch.title[:20],
+                            type(exc).__name__, detail)
+                for line in tail:
+                    log.warning("    %s", line.strip())
             try:
                 from . import ui
 
-                ui.task_done("quiz", True, ch.title)
+                ui.task_done("quiz", False, ch.title)   # 异常 = 失败，别报"完成"
             except Exception:  # noqa: BLE001
                 pass
             try:

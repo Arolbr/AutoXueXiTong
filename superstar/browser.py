@@ -843,14 +843,25 @@ class VideoPlayer:
         time.sleep(0.3)
         time.sleep(1.0)
 
+    def _ensure_ws(self) -> None:
+        """CDP 连接掉了就重连一次；重连失败给出可读异常。"""
+        if self.ws is not None:
+            return
+        try:
+            log.warning("CDP 连接已断开，尝试重连…")
+            self._open_tab()                     # 复用建标签页逻辑（内含 CDP 连接）
+            log.info("CDP 重连成功")
+        except Exception as exc:  # noqa: BLE001
+            raise NetworkError(f"浏览器连接已断开且重连失败: {exc}") from exc
+
     def _send(self, method: str, params: dict | None = None) -> int:
-        assert self.ws is not None
+        self._ensure_ws()
         self._mid += 1
         self.ws.send(json.dumps({"id": self._mid, "method": method, "params": params or {}}))
         return self._mid
 
     def _eval(self, expr: str, budget: float = 14.0) -> str:
-        assert self.ws is not None
+        self._ensure_ws()
         i = self._send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
         t0 = time.time()
         while time.time() - t0 < budget:
@@ -947,7 +958,7 @@ class VideoPlayer:
 
     # ------------------------------------------------------------------ 跨域 frame ----
     def _call(self, method: str, params: dict | None = None, budget: float = 10.0) -> dict[str, Any]:
-        assert self.ws is not None
+        self._ensure_ws()
         i = self._send(method, params)
         t0 = time.time()
         while time.time() - t0 < budget:

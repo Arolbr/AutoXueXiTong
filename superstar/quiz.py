@@ -657,17 +657,23 @@ def run_quiz_browser(
     data: dict[str, Any] = {}
 
     if quiz_url:
+        t0 = _t.time()
+        log.info("  → 打开测验页: %s", quiz_url[:90])
         try:
             player._navigate(quiz_url)
         except Exception as exc:  # noqa: BLE001
             res.message = f"打开测验页失败: {exc}"
             log.warning(res.message)
             return res
+        log.info("  → 已打开（%.1fs），等页面渲染…", _t.time() - t0)
         _t.sleep(8)
+        log.info("  → 处理验证码/弹层")
         player.inline_captcha()
         player.dismiss_overlays()
         _t.sleep(2)
+        log.info("  → 抓题干（%.1fs）", _t.time() - t0)
         data = _as_items(player._eval(JS_WORK_PICK, 25))
+        log.info("  → 抓到题目 %d 个", len(data.get("items") or []))
         if not (data.get("items") or []):
             try:
                 data = player.extract_work(quiz_url)
@@ -727,6 +733,7 @@ def _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
         return res
 
     questions = questions_from_items(items)
+    log.info("  → 解析出题目 %d 道", len(questions))
     res.total = len(questions)
     if not questions:
         res.message = "题目节点都在，但题干全为空（页面结构可能变化）"
@@ -742,7 +749,18 @@ def _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
             from .fontmap import ensure_mapping
 
             sample = "".join(q.stem + "".join(t for _, t in q.options) for q in questions)
-            mp = ensure_mapping(player, getattr(api, "s", None), sample)
+            log.info("  → 字体反混淆中（首次构建字形缓存可能要 1~2 分钟）…")
+            t_fm = _t.time()
+            import concurrent.futures as _fut
+
+            with _fut.ThreadPoolExecutor(max_workers=1) as _pool:
+                _f = _pool.submit(ensure_mapping, player, getattr(api, "s", None), sample)
+                try:
+                    mp = _f.result(timeout=150)
+                except _fut.TimeoutError:
+                    log.warning("字体反混淆超时（>150s），跳过，用原始文本作答")
+                    mp = None
+            log.info("  → 反混淆完成（%.1fs）", _t.time() - t_fm)
             if mp:
                 hit = 0
                 for q in questions:
@@ -759,11 +777,42 @@ def _finish_quiz(player, api, answerer, cfg, course, chapter, work_id,
         except Exception as exc:  # noqa: BLE001
             log.warning("字体反混淆失败: %s", exc)
 
-    shots = ocr_questions(questions, player, cfg)
+    # ---- OCR 截图：给 120 秒上限，卡住就跳过（无截图也能靠文本作答） ----
+    import concurrent.futures as _cf
+
+    log.info("  → OCR 截图…")
+    t_ocr = _t.time()
+    shots: list = []
+    with _cf.ThreadPoolExecutor(max_workers=1) as _p:
+        _f = _p.submit(ocr_questions, questions, player, cfg)
+        try:
+            shots = _f.result(timeout=120)
+        except _cf.TimeoutError:
+            log.warning("OCR 截图超时（>120s），跳过，按纯文本作答")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR 截图失败: %s", exc)
+    log.info("  → OCR 完成（%.1fs，截图 %d 张）", _t.time() - t_ocr, len(shots or []))
+
     from .vision import VisionAnswerer
 
-    answers = answer_questions(questions, answerer, cfg, player=player, shots=shots,
-                               vision=VisionAnswerer(cfg), reviewer=reviewer)
+    # ---- AI 作答：给 300 秒上限，超时按"未作答"结束，别拖到看门狗 ----
+    log.info("  → AI 作答中（%d 题）…", len(questions))
+    t_ans = _t.time()
+    answers: list = []
+    with _cf.ThreadPoolExecutor(max_workers=1) as _p:
+        _f = _p.submit(answer_questions, questions, answerer, cfg,
+                       player=player, shots=shots,
+                       vision=VisionAnswerer(cfg), reviewer=reviewer)
+        try:
+            answers = _f.result(timeout=300)
+        except _cf.TimeoutError:
+            log.warning("AI 作答超时（>300s），本题跳过")
+            res.message = (res.message or "") + "；AI 作答超时"
+        except Exception as exc:  # noqa: BLE001
+            log.warning("AI 作答失败: %s", exc)
+            res.message = (res.message or "") + f"；AI 作答失败: {exc}"
+    log.info("  → 作答完成（%.1fs，作答 %d 题）", _t.time() - t_ans,
+             sum(1 for a in answers if getattr(a, "value", "")))
     res.answers = answers
     res.answered = sum(1 for a in answers if a.value)
     res.accepted = sum(1 for a in answers if a.accepted and a.value)
