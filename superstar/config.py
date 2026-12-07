@@ -157,6 +157,15 @@ class AICfg:
 
 
 @dataclass
+class FaceCfg:
+    """人脸核验自动化。y4m 为假摄像头视频源（Chrome 只认 Y4M）。"""
+
+    y4m: str = ""                 # 例如 data/face.y4m；留空=不启用（走人工）
+    auto_click: bool = True       # 自动点"开始验证/同意"这类按钮
+    wait_seconds: int = 45        # 点完之后等多久算通过
+
+
+@dataclass
 class VideoCfg:
     engine: str = "browser"              # browser=真实播放(推荐) / requests=直接上报
     headless: bool = True
@@ -267,7 +276,7 @@ class RuntimeCfg:
     lanes_foreground: bool = True   # 非视频泳道是否允许在视频空闲时切前台
     color: bool = True
     continue_on_error: bool = True
-    max_minutes_per_course: int = 90
+    max_minutes_per_course: int = 0     # 0 = 不限制（默认）
     print_report: bool = True
 
 
@@ -277,6 +286,7 @@ class Config:
     course: CourseCfg = field(default_factory=CourseCfg)
     task: TaskCfg = field(default_factory=TaskCfg)
     video: VideoCfg = field(default_factory=VideoCfg)
+    face: FaceCfg = field(default_factory=FaceCfg)
     ai: AICfg = field(default_factory=AICfg)
     vision: VisionCfg = field(default_factory=VisionCfg)
     quiz: QuizCfg = field(default_factory=QuizCfg)
@@ -438,7 +448,7 @@ def load(path: str | os.PathLike[str] | None = None) -> Config:
             lanes_foreground=_as_bool(r.get("lanes_foreground"), True),
             color=_as_bool(r.get("color"), True),
             continue_on_error=_as_bool(r.get("continue_on_error"), True),
-            max_minutes_per_course=_as_int(r.get("max_minutes_per_course"), 90),
+            max_minutes_per_course=_as_int(r.get("max_minutes_per_course"), 0),
             print_report=_as_bool(r.get("print_report"), True),
         ),
         source=src,

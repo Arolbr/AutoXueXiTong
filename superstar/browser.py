@@ -171,6 +171,31 @@ JS_PAUSE_MEDIA = r"""(()=>{
   return 1;
 })()"""
 
+JS_FACE_CONFIRM = r"""(() => {
+  // 常见人脸页的"开始验证 / 同意 / 继续"按钮
+  const words = ['开始验证', '开始人脸', '同意并继续', '同意', '继续', '开始采集', '开始检测', '确认'];
+  let n = 0;
+  function walk(doc, depth) {
+    if (depth > 4) return;
+    try {
+      const els = [...doc.querySelectorAll('button,a,div,span')];
+      for (const e of els) {
+        const t = (e.innerText || '').replace(/\s+/g, '').trim();
+        if (!t || t.length > 12) continue;
+        if (words.some(w => t === w || t.includes(w))) {
+          try { e.click(); n++; } catch (err) {}
+          if (n >= 3) return;
+        }
+      }
+      doc.querySelectorAll('iframe').forEach(f => {
+        try { if (f.contentDocument) walk(f.contentDocument, depth + 1); } catch (err) {}
+      });
+    } catch (err) {}
+  }
+  walk(document, 0);
+  return n;
+})()"""
+
 JS_OPEN_VIDEO_CARD = r"""(()=>{
   const title = __TITLE__;
   let clicked = 0;
@@ -770,6 +795,21 @@ class VideoPlayer:
         ]
         if self.vcfg.headless:
             args.insert(1, "--headless=new")
+
+        # 人脸核验：用假摄像头喂预置视频（Y4M），实现自动过人脸
+        _y4m = (os.environ.get("SUPERSTAR_FACE_Y4M")
+                or (getattr(getattr(self.cfg, "face", None), "y4m", "") or "")).strip()
+        if _y4m:
+            _p = Path(_y4m)
+            if not _p.is_absolute():
+                _p = (Path(self.cfg.storage.data_dir).parent / _y4m).resolve()
+            if _p.exists():
+                args.insert(1, "--use-fake-ui-for-media-stream")
+                args.insert(2, "--use-fake-device-for-media-stream")
+                args.insert(3, f"--use-file-for-fake-video-capture={_p}")
+                log.info("人脸自动化：假摄像头视频源 %s", _p.name)
+            else:
+                log.warning("人脸视频不存在，退化为人工：%s", _p)
         # 浏览器必须和 API 走同一个出口：否则同一会话一半请求来自代理、一半来自本机，
         # 学习通看到的"同会话双出口"，风控分反而更高。
         _proxy = (getattr(self.cfg.network, "proxy", "") or "").strip()
@@ -900,10 +940,32 @@ class VideoPlayer:
         学习通的实人认证要在手机 App 里做，网页端只能等——所以这里轮询，
         而不是直接判失败（大学英语就是这种课）。
         """
-        deadline = time.time() + minutes * 60
-        ticks = 0
         global FACE_PLAYER
         FACE_PLAYER = self          # 记住是哪张标签页需要人脸，桥接层优先截它
+
+        # ---- 优先自动：假摄像头 + 自动点"开始验证" ----
+        face_cfg = getattr(self.cfg, "face", None)
+        y4m = os.environ.get("SUPERSTAR_FACE_Y4M") or (getattr(face_cfg, "y4m", "") or "")
+        if y4m and Path(y4m).exists() and getattr(face_cfg, "auto_click", True):
+            log.info("核验自动化：点击开始验证，等待通过…")
+            try:
+                clicked = self._eval(JS_FACE_CONFIRM, 8)
+                log.info("核验自动化：已点击 %s 个按钮", clicked)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("自动点击失败: %s", exc)
+            auto_deadline = time.time() + int(getattr(face_cfg, "wait_seconds", 45) or 45)
+            while time.time() < auto_deadline:
+                time.sleep(2)
+                try:
+                    if not self.page_face_required():
+                        log.info("核验自动化：已通过")
+                        return True
+                except Exception:  # noqa: BLE001
+                    return True
+            log.warning("核验自动通过超时，转人工（请用手机学习通完成）")
+
+        deadline = time.time() + minutes * 60
+        ticks = 0
         while time.time() < deadline:
             try:
                 if not self.page_face_required():
@@ -1155,7 +1217,7 @@ class VideoPlayer:
                 if not vids and self.page_face_required():
                     # 人脸核验：播放器会被遮罩挡住，video 元素永远不初始化。
                     # 这里停下来等你用手机学习通完成核验，完成后再继续。
-                    log.warning("检测到人脸核验：请在手机学习通 App 完成人脸，完成后会自动继续…")
+                    log.warning("检测到人脸核验：请在手机学习通 App 完成核验，完成后会自动继续…")
                     if self.wait_face_clear(minutes=10):
                         log.info("人脸核验已通过，继续加载视频")
                         t0 = time.time()          # 重新计时，别让人脸等待吃掉加载超时
