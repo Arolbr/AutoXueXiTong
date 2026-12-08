@@ -171,6 +171,80 @@ JS_PAUSE_MEDIA = r"""(()=>{
   return 1;
 })()"""
 
+JS_VIDEO_RECT = r"""(() => {
+  let best = null;
+  function walk(doc, depth) {
+    if (depth > 4 || best) return;
+    try {
+      for (const v of doc.querySelectorAll('video')) {
+        const r = v.getBoundingClientRect();
+        if (v.offsetParent !== null && r.width > 50 && r.height > 50) {
+          best = {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+          return;
+        }
+      }
+      doc.querySelectorAll('iframe').forEach(f => {
+        try { if (f.contentDocument) walk(f.contentDocument, depth + 1); } catch (e) {}
+      });
+    } catch (e) {}
+  }
+  walk(document, 0);
+  return best ? JSON.stringify(best) : '';
+})()"""
+
+JS_FORCE_PLAY = r"""(() => {
+  const out = {found: 0, playing: 0, dur: 0, t: 0};
+  function walk(doc, depth) {
+    if (depth > 4) return;
+    try {
+      const vs = [...doc.querySelectorAll('video')];
+      for (const v of vs) {
+        out.found++;
+        try {
+          v.muted = true;                 // 静音才能保证自动播放不被拦
+          v.autoplay = true;
+          if (v.paused) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
+          out.dur = Math.max(out.dur, Number(v.duration || 0));
+          out.t = Math.max(out.t, Number(v.currentTime || 0));
+          if (!v.paused) out.playing++;
+        } catch (e) {}
+      }
+      doc.querySelectorAll('iframe').forEach(f => {
+        try { if (f.contentDocument) walk(f.contentDocument, depth + 1); } catch (e) {}
+      });
+    } catch (e) {}
+  }
+  walk(document, 0);
+  return JSON.stringify(out);
+})()"""
+
+JS_FACE_STATE = r"""(() => {
+  let visible = 0, paused = -1, t = 0, dur = 0, hasVideo = 0;
+  function walk(doc, depth) {
+    if (depth > 4) return;
+    try {
+      for (const v of doc.querySelectorAll('video')) {
+        hasVideo++;
+        const r = v.getBoundingClientRect();
+        const vis = !!(v.offsetParent !== null && r.width > 50 && r.height > 50);
+        if (vis) {
+          visible++;
+          if (v.paused) paused = 1; else if (paused !== 0) paused = 0;
+          t = Math.max(t, Number(v.currentTime || 0));
+          dur = Math.max(dur, isFinite(v.duration) ? Number(v.duration || 0) : 0);
+        }
+      }
+      doc.querySelectorAll('iframe').forEach(f => {
+        try { if (f.contentDocument) walk(f.contentDocument, depth + 1); } catch (e) {}
+      });
+    } catch (e) {}
+  }
+  walk(document, 0);
+  const mask = document.querySelector('.chapterVideoFaceMaskDiv, [class*="faceMask"]');
+  return JSON.stringify({hasVideo: hasVideo, visible: visible, paused: paused,
+                         t: t, dur: dur, hasMask: !!mask});
+})()"""
+
 JS_FACE_CONFIRM = r"""(() => {
   // 常见人脸页的"开始验证 / 同意 / 继续"按钮
   const words = ['开始验证', '开始人脸', '同意并继续', '同意', '继续', '开始采集', '开始检测', '确认'];
@@ -202,6 +276,12 @@ JS_OPEN_VIDEO_CARD = r"""(()=>{
   function walk(doc, depth){
     if (depth > 4) return;
     try{
+      // 兜底：常见"开始/验证"类元素（按 class/id 命中）
+      const auto = [...doc.querySelectorAll(
+        '[class*="start"],[class*="verify"],[class*="begin"],[id*="start"],[id*="verify"],video,canvas'
+      )];
+      auto.slice(0, 4).forEach(e => { try { e.click(); clicked++; } catch (err) {} });
+
       const cands = [...doc.querySelectorAll('a,li,div,span')].filter(e => {
         const t = (e.innerText || '').replace(/\s+/g, ' ').trim();
         if (!t || t.length > 60) return false;
@@ -738,6 +818,7 @@ class VideoPlayer:
         self.ws: websocket.WebSocket | None = None
         self.tab_id: str = ""
         self._mid = 0
+        self.face_hook = None   # 由 tasks 注入：用接口提交人脸
         self._port = port or self.vcfg.port
         self._profile = Path(profile_dir) if profile_dir else Path(self.vcfg.profile_dir)
         self.label = label
@@ -884,13 +965,35 @@ class VideoPlayer:
         time.sleep(1.0)
 
     def _ensure_ws(self) -> None:
-        """CDP 连接掉了就重连一次；重连失败给出可读异常。"""
+        """CDP 连接掉了：优先重连到"原来那个标签页"，实在没有才新开。"""
         if self.ws is not None:
             return
+        log.warning("CDP 连接已断开，尝试重连…")
         try:
-            log.warning("CDP 连接已断开，尝试重连…")
-            self._open_tab()                     # 复用建标签页逻辑（内含 CDP 连接）
-            log.info("CDP 重连成功")
+            targets = requests.get(f"http://127.0.0.1:{self._port}/json/list", timeout=5).json()
+            pages = [t for t in targets if t.get("type") == "page"]
+            if self.tab_id:
+                pages.sort(key=lambda t: 0 if t.get("id") == self.tab_id else 1)
+            if pages:
+                ws_url = pages[0].get("webSocketDebuggerUrl")
+                self.tab_id = pages[0].get("id", self.tab_id)
+                self.ws = websocket.create_connection(ws_url, timeout=30, suppress_origin=True)
+                self._send("Page.enable")
+                self._send("Runtime.enable")
+                log.info("CDP 重连成功（附着已有标签页 %s）", (pages[0].get("url") or "")[:60])
+                return
+        except Exception as exc:  # noqa: BLE001
+            log.debug("附着已有标签页失败: %s", exc)
+
+        try:
+            self._open_tab()
+            if getattr(self, "_last_url", ""):
+                try:
+                    self._send("Page.navigate", {"url": self._last_url})
+                    time.sleep(2)
+                except Exception:  # noqa: BLE001
+                    pass
+            log.info("CDP 重连成功（新建标签页）")
         except Exception as exc:  # noqa: BLE001
             raise NetworkError(f"浏览器连接已断开且重连失败: {exc}") from exc
 
@@ -934,6 +1037,70 @@ class VideoPlayer:
         except Exception:  # noqa: BLE001
             pass
 
+    def force_play(self) -> str:
+        """强制播放：先 JS play()，仍没播就发一次真实鼠标点击（绕过 autoplay 限制）。"""
+        info = ""
+        try:
+            info = self._eval(JS_FORCE_PLAY, 12) or ""
+            if info:
+                log.info("恢复播放(JS): %s", info)
+            else:
+                # 空返回说明 evaluate 没拿到结果：打个最简诊断，便于定位
+                probe = self._eval("document.querySelectorAll('video').length", 8)
+                log.warning("恢复播放(JS) 无返回；页面 video 数量=%s", probe or "取不到")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("恢复播放(JS) 失败: %s", exc)
+        try:
+            st = json.loads(info) if info else {}
+        except ValueError:
+            st = {}
+        if st.get("playing", 0) >= 1:
+            return info
+
+        # JS 没播起来：用 CDP 发真实点击
+        try:
+            raw = self._eval(JS_VIDEO_RECT, 8)
+            rect = json.loads(raw) if raw else None
+        except Exception:  # noqa: BLE001
+            rect = None
+        if rect:
+            for kind in ("mousePressed", "mouseReleased"):
+                try:
+                    self._send("Input.dispatchMouseEvent", {
+                        "type": kind, "x": rect["x"], "y": rect["y"],
+                        "button": "left", "clickCount": 1
+                    })
+                except Exception:  # noqa: BLE001
+                    pass
+            time.sleep(1.2)
+            try:
+                info2 = self._eval(JS_FORCE_PLAY, 12) or ""
+                log.info("恢复播放(点击后): %s", info2)
+                return info2
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            log.warning("没找到可见播放器区域，无法点击")
+        return info
+
+    def _face_passed(self) -> bool:
+        """核验是否已经过了：遮罩消失 或 已回到播放页（video 且时长>0）。"""
+        try:
+            if not self.page_face_required():
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+        try:
+            raw = self._eval(JS_FACE_STATE, 6)
+            st = json.loads(raw) if raw else {}
+            if st.get("visible", 0) < 1:
+                return False                     # 遮罩后面藏着的 video 不算
+            if st.get("paused") == 0 and float(st.get("t") or 0) > 0.5:
+                return True                      # 真的在播了才算通过
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
     def wait_face_clear(self, minutes: int = 10) -> bool:
         """等人脸核验完成：遮罩消失 就算通过。
 
@@ -943,40 +1110,52 @@ class VideoPlayer:
         global FACE_PLAYER
         FACE_PLAYER = self          # 记住是哪张标签页需要人脸，桥接层优先截它
 
-        # ---- 优先自动：假摄像头 + 自动点"开始验证" ----
+        # ---- 优先：接口直接提交人脸（移植自 CxKitty，比假摄像头可靠） ----
+        hook = getattr(self, "face_hook", None)
+        if hook is not None:
+            log.info("检测到人脸，尝试接口提交…")
+            try:
+                import concurrent.futures as _cf
+
+                with _cf.ThreadPoolExecutor(max_workers=1) as _pool:
+                    _fut = _pool.submit(hook)
+                    try:
+                        ok = bool(_fut.result(timeout=20))
+                    except _cf.TimeoutError:
+                        ok = False
+                        log.warning("人脸接口提交超时（>20s），改用假摄像头")
+                if ok:
+                    log.info("人脸接口提交成功")
+                    return True
+                log.warning("人脸接口提交未通过，改用假摄像头")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("人脸接口提交异常: %s", exc)
+
+        # ---- 自动核验：最多试 3 次，失败才转人工扫码 ----
         face_cfg = getattr(self.cfg, "face", None)
         y4m = os.environ.get("SUPERSTAR_FACE_Y4M") or (getattr(face_cfg, "y4m", "") or "")
         if y4m and Path(y4m).exists() and getattr(face_cfg, "auto_click", True):
-            log.info("核验自动化：点击开始验证，等待通过…")
-            try:
-                clicked = self._eval(JS_FACE_CONFIRM, 8)
-                log.info("核验自动化：已点击 %s 个按钮", clicked)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("自动点击失败: %s", exc)
-            auto_deadline = time.time() + int(getattr(face_cfg, "wait_seconds", 45) or 45)
-            while time.time() < auto_deadline:
-                time.sleep(2)
+            log.info("检测到人脸，开始自动核验…")
+            per_try = max(10, int(getattr(face_cfg, "wait_seconds", 20) or 20))
+            for attempt in range(1, 4):
                 try:
-                    if not self.page_face_required():
-                        log.info("核验自动化：已通过")
-                        return True
+                    self._eval(JS_FACE_CONFIRM, 8)
                 except Exception:  # noqa: BLE001
-                    return True
-            log.warning("核验自动通过超时，转人工（请用手机学习通完成）")
+                    pass
+                t_end = time.time() + per_try
+                while time.time() < t_end:
+                    time.sleep(2)
+                    if self._face_passed():
+                        log.info("自动核验成功")
+                        return True
+                log.info("自动核验失败（第 %d/3 次）", attempt)
+            log.warning("自动核验三次均失败，转人工扫码")
 
         deadline = time.time() + minutes * 60
         ticks = 0
         while time.time() < deadline:
-            try:
-                if not self.page_face_required():
-                    return True
-            except Exception:  # noqa: BLE001
+            if self._face_passed():
                 return True
-            ticks += 1
-            if ticks % 3 == 0:
-                # 每 15 秒重发一次提示：二维码/人脸页有时是异步渲染的，
-                # 第一张截图可能还没画出来，重发能让前端拿到带二维码的那张。
-                log.warning("仍在等待人脸核验（请用手机学习通扫码或完成人脸）… 第 %d 次", ticks // 3)
             time.sleep(5)
         return False
 
@@ -1214,12 +1393,40 @@ class VideoPlayer:
                 time.sleep(1.5)
                 state = self._read(play=True, rate=rate, target=object_id, seek0=start_over)
                 vids = self._parse(state)
+                # 卡住检测：有视频但进度/时长三轮不变 → 强制 play 一次
+                _sig = (vids[0].get("d", 0), vids[0].get("t", 0)) if vids else None
+                # 空页/无 video 的自愈：连续几轮都拿不到视频就主动救一下
+                if not vids:
+                    self._empty = getattr(self, "_empty", 0) + 1
+                    if self._empty in (4, 10, 18):
+                        log.info("第 %d 轮仍没有 video，尝试恢复播放", self._empty)
+                        self.force_play()
+                    if self._empty == 24:
+                        try:
+                            log.info("仍未出现 video，重新打开本章页面")
+                            self._navigate(getattr(self, "_last_url", "") or "")
+                            time.sleep(3)
+                        except Exception:  # noqa: BLE001
+                            pass
+                else:
+                    self._empty = 0
+                if _sig is not None and _sig == getattr(self, "_last_sig", None):
+                    self._stall = getattr(self, "_stall", 0) + 1
+                    if self._stall >= 3 and self._stall % 3 == 0:
+                        log.info("播放停滞，尝试强制恢复")
+                        self.force_play()
+                else:
+                    self._stall = 0
+                self._last_sig = _sig
                 if not vids and self.page_face_required():
                     # 人脸核验：播放器会被遮罩挡住，video 元素永远不初始化。
                     # 这里停下来等你用手机学习通完成核验，完成后再继续。
                     log.warning("检测到人脸核验：请在手机学习通 App 完成核验，完成后会自动继续…")
                     if self.wait_face_clear(minutes=10):
                         log.info("人脸核验已通过，继续加载视频")
+                        time.sleep(2)
+                        # 核验通过后播放器常处于"暂停 + 0 秒"：JS 播放 + 真实点击兜底
+                        self.force_play()
                         t0 = time.time()          # 重新计时，别让人脸等待吃掉加载超时
                         continue
                     res.note = "人脸核验等待超时（10 分钟内未检测到完成），请手动完成后再跑"

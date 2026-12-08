@@ -24,6 +24,44 @@ from .logger import get
 
 log = get("task")
 
+from . import faceapi   # noqa: E402
+
+
+def _jpg_from_y4m(y4m: str) -> str:
+    """没有原图时，从 y4m 第一帧还原一张 jpg（接口提交人脸用）。"""
+    try:
+        from pathlib import Path as _P
+
+        from PIL import Image
+
+        p = _P(y4m)
+        if not p.exists():
+            return ""
+        with p.open("rb") as f:
+            header = f.readline().decode("ascii", "ignore")
+            if not header.startswith("YUV4MPEG2"):
+                return ""
+            w = h = 0
+            for tok in header.split():
+                if tok.startswith("W"):
+                    w = int(tok[1:])
+                elif tok.startswith("H"):
+                    h = int(tok[1:])
+            if not (w and h):
+                return ""
+            if not f.readline().startswith(b"FRAME"):
+                return ""
+            y_plane = f.read(w * h)
+            if len(y_plane) < w * h:
+                return ""
+        Image.frombytes("L", (w, h), y_plane).convert("RGB").save(
+            p.with_suffix(".jpg"), format="JPEG", quality=92)
+        return str(p.with_suffix(".jpg"))
+    except Exception:  # noqa: BLE001
+        return ""
+
+_API_BLOCKED: set[str] = set()   # 接口上报被拒的课程，后续直接浏览器真播
+
 VIDEO_CHUNK = 15          # requests 引擎每次上报推进的秒数
 MAX_VIDEO_STEPS = 20000
 
@@ -153,6 +191,9 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
     # 2) 接口模式（可选）：不播视频，直接按时间轴上报
     #    降级顺序：接口 1 轮 → 接口第 2 轮 → 浏览器 1.0x → 记入"请手动播放"清单
     engine = (cfg.video.engine or "").strip().lower()
+    if course.key in _API_BLOCKED and engine == "auto":
+        log.info("该课程接口上报被平台拒绝，直接浏览器真播: %s", job.title[:26])
+        engine = "browser"
     if engine in ("api", "http", "auto"):
         from .videoapi import play_video_api
 
@@ -164,8 +205,14 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
             except CaptchaBlocked:
                 raise
             except Exception as exc:  # noqa: BLE001
-                log.warning("接口模式异常（第 %d 轮）: %s", attempt, exc)
+                msg = str(exc)
                 api_stat = TaskStat(kind="video", title=job.title, note=f"接口模式异常: {exc}")
+                # 403/风控拒绝接口上报：这类任务点只能真播，别浪费第二轮
+                if "403" in msg or "E1003" in msg:
+                    _API_BLOCKED.add(course.key)     # 本课程后续都别再试接口
+                    log.warning("接口上报被拒（403），改用浏览器真播：%s", job.title[:26])
+                    break
+                log.warning("接口模式异常（第 %d 轮）: %s", attempt, exc)
             if api_stat is not None and api_stat.ok:
                 return api_stat
             if attempt < rounds:
@@ -180,6 +227,25 @@ def play_video(api: ChaoxingAPI, cfg: Config, course: Course, chapter: Chapter, 
     if cfg.video.engine == "browser" or engine == "auto":
         try:
             player = player or get_player(cfg, api)
+            if player is not None and getattr(player, "face_hook", None) is None:
+                def _face_hook(_api=api, _course=course, _chapter=chapter, _job=job):
+                    import os as _os
+                    from pathlib import Path as _P
+                    jpg = _os.environ.get("SUPERSTAR_FACE_JPG", "") or (getattr(cfg.face, "jpg", "") or "")
+                    if not jpg or not _P(jpg).exists():
+                        # 没有原图：从 y4m 还原一张
+                        y4m = _os.environ.get("SUPERSTAR_FACE_Y4M", "") or ""
+                        jpg = _jpg_from_y4m(y4m) if y4m else ""
+                    if not jpg or not _P(jpg).exists():
+                        return False
+                    return faceapi.submit(_api, jpg, {
+                        "courseId": _course.course_id,
+                        "clazzId": _course.clazz_id,
+                        "cpi": getattr(_course, "cpi", ""),
+                        "chapterId": _chapter.knowledge_id,
+                        "objectId": _job.object_id,
+                    })
+                player.face_hook = _face_hook
             url = api.study_url(course, chapter)
             # 预检：study 页可能被风控 302 到 antispiderShowVerify.ac。
             # 不先查这个，浏览器会在验证页上干等 45 秒然后报「没找到 video」。

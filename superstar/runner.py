@@ -75,6 +75,23 @@ class RunReport:
         return sum(getattr(c, attr) for c in self.courses)
 
 
+def _proxy_alive(proxy: str, timeout: float = 1.5) -> bool:
+    """配置了代理但代理没开（比如 Clash 关了）时，直接返回 False，避免所有请求卡住。"""
+    try:
+        from urllib.parse import urlparse
+
+        u = urlparse(proxy if "://" in proxy else f"http://{proxy}")
+        host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        if not host:
+            return False
+        import socket
+
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class Runner:
     def __init__(self, cfg: Config, only: set[str] | None = None, course_filter: str | None = None):
         self.cfg = cfg
@@ -87,6 +104,14 @@ class Runner:
 
     # ------------------------------------------------------------------ 入口 ----
     def run(self) -> RunReport:
+        # 代理探活：Clash 关了就自动直连，避免所有请求挂到超时
+        _proxy = (getattr(self.cfg.network, "proxy", "") or "").strip()
+        if _proxy:
+            if _proxy_alive(_proxy):
+                log.info("代理可用：%s", _proxy)
+            else:
+                log.warning("代理 %s 连不上（可能已关闭），本次改为直连", _proxy)
+                self.cfg.network.proxy = ""
         try:
             return self._run()
         except KeyboardInterrupt:
