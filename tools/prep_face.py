@@ -1,11 +1,12 @@
-"""准备人脸素材：输出 <base>.jpg 和 <base>.y4m 两份。
+"""人脸素材：输出 <base>.jpg 与 <base>.y4m（给 Chrome 假摄像头用）。
+
+针对"假摄像头成功率"做的优化：
+  * 640x480 / 30fps（贴近真实摄像头常见规格，避免被识别为异常设备）
+  * 缓速推近 + 轻微横移 + 亮度呼吸（避免"完全静止帧"被判静态图）
+  * C420jpeg 色彩格式（Chrome 兼容性最好）
 
 用法：
-    python prep_face.py <输入文件> <输出基名>
-输入支持：jpg/png/webp（图片）或 .y4m（视频）
-输出：
-    <输出基名>.jpg    给接口提交用（真彩原图）
-    <输出基名>.y4m    给 Chrome 假摄像头用
+    python prep_face.py <输入图片/y4m> <输出基名>
 """
 from __future__ import annotations
 
@@ -15,9 +16,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-W, H = 480, 360
-FPS = 15
-SECONDS = 8
+W, H = 640, 480
+FPS = 30
+SECONDS = 6
 
 
 def load_rgb(src: Path) -> Image.Image:
@@ -31,13 +32,13 @@ def load_rgb(src: Path) -> Image.Image:
                 elif tok.startswith("H"):
                     h = int(tok[1:])
             if not f.readline().startswith(b"FRAME"):
-                raise SystemExit("y4m 里没有帧")
+                raise SystemExit("y4m 没有帧")
             y = f.read(w * h)
         return Image.frombytes("L", (w, h), y).convert("RGB")
     return Image.open(src).convert("RGB")
 
 
-def fit_4x3(img: Image.Image) -> Image.Image:
+def fit(img: Image.Image) -> Image.Image:
     iw, ih = img.size
     want = W / H
     if iw / ih > want:
@@ -47,11 +48,20 @@ def fit_4x3(img: Image.Image) -> Image.Image:
     return img.crop((0, (ih - nh) // 2, iw, (ih + nh) // 2))
 
 
-def frame_yuv(img: Image.Image, zoom: float) -> bytes:
+def frame(img: Image.Image, t: float, total: int) -> bytes:
+    """t ∈ [0,1)：缓慢推近 + 横移 + 亮度呼吸。"""
+    zoom = 1.0 + 0.05 * (0.5 - 0.5 * np.cos(2 * np.pi * t))
+    dx = int(6 * np.sin(2 * np.pi * t))
     w, h = int(W * zoom), int(H * zoom)
     im = img.resize((w, h), Image.LANCZOS)
-    im = im.crop(((w - W) // 2, (h - H) // 2, (w - W) // 2 + W, (h - H) // 2 + H))
+    left = (w - W) // 2 + dx
+    top = (h - H) // 2
+    im = im.crop((left, top, left + W, top + H))
+
     arr = np.asarray(im, dtype=np.float32)
+    flick = 1.0 + 0.012 * np.sin(2 * np.pi * 2 * t)     # 亮度轻微起伏
+    arr = np.clip(arr * flick, 0, 255)
+
     r, g, b = arr[..., 0], arr[..., 1], arr[..., 2]
     y = 0.299 * r + 0.587 * g + 0.114 * b
     u = -0.169 * r - 0.331 * g + 0.500 * b + 128
@@ -71,22 +81,20 @@ def main() -> int:
     src, base = Path(sys.argv[1]), Path(sys.argv[2]).with_suffix("")
     base.parent.mkdir(parents=True, exist_ok=True)
 
-    img = load_rgb(src)
-    full = fit_4x3(img)
-
+    img = fit(load_rgb(src))
     jpg = base.with_suffix(".jpg")
-    full.save(jpg, format="JPEG", quality=92)
-    print(f"jpg: {jpg} ({jpg.stat().st_size // 1024} KB)")
+    img.save(jpg, format="JPEG", quality=92)
 
-    y4m = base.with_suffix(".y4m")
     total = FPS * SECONDS
+    y4m = base.with_suffix(".y4m")
     with y4m.open("wb") as f:
         f.write(f"YUV4MPEG2 W{W} H{H} F{FPS}:1 Ip A1:1 C420jpeg\n".encode())
         for i in range(total):
-            zoom = 1.0 + 0.04 * (0.5 - 0.5 * np.cos(2 * np.pi * i / total))
             f.write(b"FRAME\n")
-            f.write(frame_yuv(full, zoom))
-    print(f"y4m: {y4m} ({y4m.stat().st_size / 1024 / 1024:.1f} MB)")
+            f.write(frame(img, i / total, total))
+
+    print(f"jpg: {jpg} ({jpg.stat().st_size // 1024} KB)")
+    print(f"y4m: {y4m} ({y4m.stat().st_size / 1024 / 1024:.1f} MB, {W}x{H}@{FPS}fps)")
     return 0
 
 

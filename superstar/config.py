@@ -162,6 +162,7 @@ class FaceCfg:
 
     y4m: str = ""                 # 例如 data/face.y4m；留空=不启用（走人工）
     auto_click: bool = True       # 自动点"开始验证/同意"这类按钮
+    h5_mobile: bool = True        # 人脸页优先试移动端 H5（网页摄像头采集）
     wait_seconds: int = 45        # 点完之后等多久算通过
 
 

@@ -87,17 +87,41 @@ def _session_of(api: Any):
     return s
 
 
+def _cookies_of(session: Any):
+    """兼容两种会话：requests.Session（cookies 直接在对象上）与项目包装（在 .s 上）。"""
+    try:
+        jar = getattr(session, "s", None)
+        if jar is not None and hasattr(jar, "cookies"):
+            return jar.cookies
+    except Exception:  # noqa: BLE001
+        pass
+    return getattr(session, "cookies", None)
+
+
 def _puid(session: Any) -> str:
-    for name in ("_uid", "puid"):
+    jar = _cookies_of(session)
+    if jar is None:
+        return ""
+    for name in ("_uid", "UID", "puid", "id"):
         try:
-            v = session.s.cookies.get(name)
+            v = jar.get(name)
             if v:
                 return str(v)
         except Exception:  # noqa: BLE001
             pass
+    # 某些 cookie jar 需要按域名取
+    try:
+        for item in jar:
+            if getattr(item, "name", "") in ("_uid", "UID"):
+                return str(item.value)
+    except Exception:  # noqa: BLE001
+        pass
     return ""
 
 
+LAST_REASON = ""           # 最近一次失败原因（上层据此判断是否必须用 App）
+_OBJECT_ID = ""          # 复用已上传的照片，避免重复上传
+_OBJECT_TIME = 0.0
 _COOLDOWN_UNTIL = 0.0        # 失败后冷却，避免每个视频都白等
 _COOLDOWN_SEC = 600
 
@@ -138,12 +162,17 @@ def submit(api: Any, jpg_path: str | Path, ids: dict[str, str]) -> bool:
         globals()["_COOLDOWN_UNTIL"] = _t.time() + _COOLDOWN_SEC
         return False
 
-    data = _jitter_jpeg(Path(jpg_path))
-    if not data:
+    # 同一张照片 10 分钟内复用 objectId
+    import time as _t0
+    global _OBJECT_ID, _OBJECT_TIME
+    object_id = _OBJECT_ID if (_t0.time() - _OBJECT_TIME < 600) else ""
+    data = None if object_id else _jitter_jpeg(Path(jpg_path))
+    if not object_id and not data:
         return False
 
     try:
-        log.info("人脸: 上传照片（%d KB）…", max(1, len(data) // 1024))
+        if not object_id:
+            log.info("人脸: 上传照片（%d KB）…", max(1, len(data) // 1024))
         r = session.post(
             API_UPLOAD,
             params={"uploadtype": "face", "_token": token, "puid": _puid(session)},
@@ -151,12 +180,13 @@ def submit(api: Any, jpg_path: str | Path, ids: dict[str, str]) -> bool:
             timeout=25,
         )
         js = r.json() or {}
-        object_id = js.get("objectId")
+        object_id = js.get("objectId") or object_id
         if not object_id:
             globals()["_COOLDOWN_UNTIL"] = _t.time() + _COOLDOWN_SEC
             log.warning("人脸上传失败: result=%s msg=%s 全文=%s",
                         js.get("result"), js.get("msg") or js.get("message"), str(js)[:200])
             return False
+        _OBJECT_ID, _OBJECT_TIME = object_id, _t0.time()
         log.info("人脸上传成功 objectId=%s", object_id)
     except Exception as exc:  # noqa: BLE001
         log.warning("人脸上传异常: %s", exc)
@@ -174,11 +204,13 @@ def submit(api: Any, jpg_path: str | Path, ids: dict[str, str]) -> bool:
         "type": "1",
     }
     ok = False
+    last_msg = ""
     try:
         r = session.get(API_SUBMIT_NEW, params=params, timeout=20)
         js = r.json() or {}
         ok = bool(js.get("status"))
-        log.info("人脸核验提交(新): status=%s msg=%s", js.get("status"), js.get("msg", ""))
+        last_msg = str(js.get("msg") or "")
+        log.info("人脸核验提交(新): status=%s msg=%s", js.get("status"), last_msg)
     except Exception as exc:  # noqa: BLE001
         log.debug("新接口失败: %s", exc)
 
@@ -194,10 +226,13 @@ def submit(api: Any, jpg_path: str | Path, ids: dict[str, str]) -> bool:
             }, timeout=20)
             js = r.json() or {}
             ok = bool(js.get("status"))
+            if not js.get("status"):
+                last_msg = str(js.get("msg") or last_msg)
             log.info("人脸核验提交(旧): status=%s msg=%s", js.get("status"), js.get("msg", ""))
         except Exception as exc:  # noqa: BLE001
             log.debug("旧接口失败: %s", exc)
 
+    globals()["LAST_REASON"] = "" if ok else last_msg[:120]
     if ok:
         globals()["_COOLDOWN_UNTIL"] = 0.0
     else:

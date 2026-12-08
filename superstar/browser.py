@@ -219,6 +219,31 @@ JS_FORCE_PLAY = r"""(() => {
   return JSON.stringify(out);
 })()"""
 
+JS_FACE_REGION = r"""(() => {
+  const sels = ['.chapterVideoFaceMaskDiv', '[class*="faceMask"]', '[class*="qrcode"]',
+                '[class*="QRCode"]', '[id*="qrcode"]', 'canvas'];
+  function walk(doc, depth) {
+    if (depth > 4) return null;
+    try {
+      for (const sel of sels) {
+        for (const el of doc.querySelectorAll(sel)) {
+          const r = el.getBoundingClientRect();
+          if (el.offsetParent !== null && r.width > 120 && r.height > 120) {
+            return {x: Math.max(0, r.left), y: Math.max(0, r.top),
+                    width: Math.min(r.width, 900), height: Math.min(r.height, 900)};
+          }
+        }
+      }
+      for (const f of doc.querySelectorAll('iframe')) {
+        try { if (f.contentDocument) { const r2 = walk(f.contentDocument, depth + 1); if (r2) return r2; } } catch (e) {}
+      }
+    } catch (e) {}
+    return null;
+  }
+  const r = walk(document, 0);
+  return r ? JSON.stringify(r) : '';
+})()"""
+
 JS_FACE_STATE = r"""(() => {
   let visible = 0, paused = -1, t = 0, dur = 0, hasVideo = 0;
   function walk(doc, depth) {
@@ -799,6 +824,7 @@ class _ProgressLine:
 LAST_ACTIVE = None      # 最近激活的播放器（Web 桥抓截图用）
 FACE_PLAYER = None      # 检测到人脸的那张标签页，桥接层优先用它截图
 FACE_LOCK = threading.Lock()   # 人脸核验串行：一次只处理一个泳道
+FACE_LAST_OK = 0.0             # 本轮最近一次核验通过的时间戳
 
 
 class VideoPlayer:
@@ -983,6 +1009,7 @@ class VideoPlayer:
                 self._send("Page.enable")
                 self._send("Runtime.enable")
                 log.info("CDP 重连成功（附着已有标签页 %s）", (pages[0].get("url") or "")[:60])
+                self._grant_camera()
                 return
         except Exception as exc:  # noqa: BLE001
             log.debug("附着已有标签页失败: %s", exc)
@@ -1085,6 +1112,77 @@ class VideoPlayer:
             log.warning("没找到可见播放器区域，无法点击")
         return info
 
+    def _try_h5_face(self) -> bool:
+        """用移动端 UA 重开本章，让人脸页走 H5 摄像头采集（假摄像头喂帧）。"""
+        url = getattr(self, "_last_url", "") or ""
+        if not url:
+            return False
+        mobile_ua = ("Mozilla/5.0 (Linux; Android 13; MI 13) AppleWebKit/537.36 "
+                     "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+        try:
+            self._send("Emulation.setUserAgentOverride", {
+                "userAgent": mobile_ua, "platform": "Android",
+                "acceptLanguage": "zh-CN,zh;q=0.9",
+            })
+            self._send("Emulation.setDeviceMetricsOverride", {
+                "width": 412, "height": 915, "deviceScaleFactor": 2.6, "mobile": True,
+            })
+            log.info("人脸: 切换到移动端 UA，尝试 H5 摄像头核验")
+            self._navigate(url)
+            time.sleep(4)
+            for _ in range(3):
+                try:
+                    self._eval(JS_FACE_CONFIRM, 8)
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(5)
+                if self._face_passed():
+                    log.info("人脸: H5 核验通过")
+                    return True
+                try:
+                    txt = self._eval(
+                        "document.body ? document.body.innerText.slice(0,300) : ''", 8) or ""
+                    if "app" in txt.lower() and "人脸" in txt:
+                        log.warning("人脸: H5 页面仍要求使用 App")
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            log.debug("H5 人脸尝试失败: %s", exc)
+        finally:
+            try:
+                self._send("Emulation.clearDeviceMetricsOverride", {})
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def _grant_camera(self) -> None:
+        """显式授予摄像头权限，并让 getUserMedia 总是返回假设备。"""
+        try:
+            self._send("Browser.grantPermissions", {
+                "origin": "https://mooc1.chaoxing.com",
+                "permissions": ["audioCapture", "videoCapture"],
+            })
+        except Exception as exc:  # noqa: BLE001
+            log.debug("grantPermissions 失败: %s", exc)
+        js = r"""(() => {
+          if (!navigator.mediaDevices) return;
+          const md = navigator.mediaDevices;
+          if (md.__camPatched) return;
+          md.__camPatched = true;
+          const orig = md.getUserMedia.bind(md);
+          md.getUserMedia = (c) => orig(c && c.video ? { video: true, audio: false }
+                                                   : (c || { video: true, audio: false }));
+          md.enumerateDevices = () => Promise.resolve([
+            {kind: 'videoinput', label: 'HD Webcam', deviceId: 'default',
+             groupId: 'g1', toJSON() { return this; }}
+          ]);
+        })()"""
+        try:
+            self._eval(js, 6)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _face_passed(self) -> bool:
         """核验是否已经过了：遮罩消失 或 已回到播放页（video 且时长>0）。"""
         try:
@@ -1101,6 +1199,35 @@ class VideoPlayer:
                 return True                      # 真的在播了才算通过
         except Exception:  # noqa: BLE001
             pass
+        return False
+
+    def face_screenshot(self) -> str:
+        """只截人脸/二维码区域；找不到就回退整页。"""
+        try:
+            raw = self._eval(JS_FACE_REGION, 8)
+            if raw:
+                rect = json.loads(raw)
+                params = {"format": "png", "fromSurface": True, "clip": {
+                    "x": rect["x"], "y": rect["y"],
+                    "width": rect["width"], "height": rect["height"], "scale": 2}}
+                r = self._call("Page.captureScreenshot", params, 15)
+                data = (r.get("result") or {}).get("data") or ""
+                if data:
+                    log.info("人脸截图：已裁剪到 %.0fx%.0f 区域", rect["width"], rect["height"])
+                    return data
+        except Exception as exc:  # noqa: BLE001
+            log.debug("裁剪截图失败: %s", exc)
+        return self.screenshot_page()
+
+    def _wait_human_scan(self, minutes: int) -> bool:
+        """人工兜底：提示扫码，等遮罩消失（桥接层会推送页面截图）。"""
+        log.warning("核验需要人工：请在手机学习通 App 完成（或扫码），完成后自动继续")
+        deadline = time.time() + minutes * 60
+        while time.time() < deadline:
+            time.sleep(5)
+            if self._face_passed():
+                log.info("人工核验完成")
+                return True
         return False
 
     def wait_face_clear(self, minutes: int = 10) -> bool:
@@ -1125,6 +1252,21 @@ class VideoPlayer:
         global FACE_PLAYER
         FACE_PLAYER = self
 
+        face_cfg = getattr(self.cfg, "face", None)
+
+        # ---- 本轮已经核验过：直接重载页面确认，不再重复提交 ----
+        global FACE_LAST_OK
+        if FACE_LAST_OK and (time.time() - FACE_LAST_OK < 600):
+            log.info("本轮已通过核验（%.0f 秒前），直接重载页面确认",
+                     time.time() - FACE_LAST_OK)
+            try:
+                self._navigate(getattr(self, "_last_url", "") or "")
+                time.sleep(3)
+            except Exception:  # noqa: BLE001
+                pass
+            if self._face_passed():
+                return True
+
         # ---- 优先：接口直接提交人脸（比假摄像头稳定，不依赖页面 DOM） ----
         hook = getattr(self, "face_hook", None)
         if hook is not None:
@@ -1140,14 +1282,35 @@ class VideoPlayer:
                         ok = False
                         log.warning("人脸接口提交超时（>20s），改用假摄像头")
                 if ok:
-                    log.info("人脸接口提交成功")
-                    return True
+                    FACE_LAST_OK = time.time()
+                    log.info("人脸接口提交成功，重新加载页面确认…")
+                    try:
+                        self._navigate(getattr(self, "_last_url", "") or "")
+                        time.sleep(3)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if self._face_passed():
+                        log.info("核验已解除，继续播放")
+                        return True
+                    log.warning("提交成功但页面仍在核验页，稍后重试")
+                    time.sleep(getattr(face_cfg, "retry_seconds", 8) if face_cfg else 8)
+                # 平台要求 App 实人认证：网页手段一律无效，直接转扫码
+                try:
+                    from . import faceapi as _fa
+
+                    if "app" in (_fa.LAST_REASON or "").lower():
+                        log.warning("该课程要求 App 实人认证，先试移动端 H5")
+                        if getattr(face_cfg, "h5_mobile", True) and self._try_h5_face():
+                            return True
+                        log.warning("H5 也不行，转人工扫码")
+                        return self._wait_human_scan(minutes)
+                except Exception:  # noqa: BLE001
+                    pass
                 log.warning("人脸接口提交未通过，改用假摄像头")
             except Exception as exc:  # noqa: BLE001
                 log.warning("人脸接口提交异常: %s", exc)
 
         # ---- 自动核验：最多试 3 次，失败才转人工扫码 ----
-        face_cfg = getattr(self.cfg, "face", None)
         y4m = os.environ.get("SUPERSTAR_FACE_Y4M") or (getattr(face_cfg, "y4m", "") or "")
         if y4m and Path(y4m).exists() and getattr(face_cfg, "auto_click", True):
             log.info("检测到人脸，开始自动核验…")
@@ -1164,7 +1327,10 @@ class VideoPlayer:
                         log.info("自动核验成功")
                         return True
                 log.info("自动核验失败（第 %d/3 次）", attempt)
-            log.warning("自动核验三次均失败，转人工扫码")
+            log.warning("自动核验三次均失败，尝试移动端 H5 摄像头核验")
+            if getattr(face_cfg, "h5_mobile", True) and self._try_h5_face():
+                return True
+            log.warning("H5 也不行，转人工扫码")
 
         deadline = time.time() + minutes * 60
         ticks = 0
@@ -1210,6 +1376,7 @@ class VideoPlayer:
         self._send("Network.enable")
         self._send("Page.enable")
         self._send("Runtime.enable")
+        self._grant_camera()
         self._send("Page.navigate", {"url": url})
 
     # ------------------------------------------------------------------ 跨域 frame ----
@@ -1446,7 +1613,7 @@ class VideoPlayer:
                 if not vids and self.page_face_required():
                     # 人脸核验：播放器会被遮罩挡住，video 元素永远不初始化。
                     # 这里停下来等你用手机学习通完成核验，完成后再继续。
-                    log.warning("检测到人脸核验：请在手机学习通 App 完成核验，完成后会自动继续…")
+                    log.warning("核验需要人工：请在手机学习通 App 完成（或扫码），完成后自动继续")
                     if self.wait_face_clear(minutes=10):
                         log.info("人脸核验已通过，继续加载视频")
                         time.sleep(2)
