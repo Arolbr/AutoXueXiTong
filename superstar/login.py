@@ -41,6 +41,9 @@ class Login:
         self.last_reason = ""
 
     # ------------------------------------------------------------------ 主流程 ----
+    def _t(self, name: str, t0: float) -> None:
+        log.info("  登录·%s 完成（%.1fs）", name, time.time() - t0)
+
     def run(self, force: bool = False) -> dict[str, Any]:
         force = force or self.cfg.account.force_relogin
 
@@ -67,13 +70,18 @@ class Login:
             "auto": [self._fanyalogin, self._api_login],
         }.get(mode, [self._fanyalogin, self._api_login])
 
+        log.info("登录流程开始（force=%s，模式=%s）", force, self.cfg.account.captcha_mode)
         last_err: Exception | None = None
         fails: list[str] = []
         for fn in strategies:
             try:
+                _t1 = time.time()
                 log.info("尝试登录方式: %s", fn.__name__)
                 if fn():
+                    log.info("  %s 返回 True（%.1fs）", fn.__name__, time.time() - _t1)
+                    _t2 = time.time()
                     if self._verify():
+                        log.info("  会话校验通过（%.1fs）", time.time() - _t2)
                         self.s.save_cookies()
                         return self.result
                     hint = self._result_text() or self.last_reason
@@ -114,6 +122,7 @@ class Login:
 
     # ------------------------------------------------------------------ 预请求 ----
     def _prime(self) -> None:
+        _t0 = time.time()
         """先访问登录页与首页，拿到 passport 的初始 cookie。"""
         try:
             self.s.get(ep.LOGIN_PAGE, referer=ep.ICHAOXING + "/")

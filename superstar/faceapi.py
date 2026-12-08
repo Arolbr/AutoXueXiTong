@@ -1,4 +1,4 @@
-"""人脸核验：直接用接口提交（移植自 CxKitty 的做法）。
+"""人脸核验：直接用平台接口提交照片完成比对。
 
 流程：
   1. GET  https://pan-yz.chaoxing.com/api/token/uservalid        → 拿云盘 _token
@@ -26,7 +26,7 @@ API_SUBMIT_OLD = "https://mooc1-api.chaoxing.com/mooc-ans/knowledge/uploadInfo"
 
 
 def _jitter_jpeg(path: Path) -> bytes | None:
-    """轻微扰动像素，破坏哈希风控（CxKitty 同款做法）。"""
+    """轻微扰动像素，避免同一张图被重复提交识别。"""
     try:
         from PIL import Image
         import numpy as np
@@ -56,7 +56,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 def _plain(api: Any):
     """独立的 requests 会话：复用 cookie，但不走代理、不带项目里的重试逻辑。
 
-    CxKitty 就是这么干的——直连，最省事，也最不容易卡住。
+    直连、不重试、不读系统代理，最省事也最不容易卡住。
     """
     try:
         import requests

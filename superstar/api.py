@@ -276,7 +276,9 @@ class ChaoxingAPI:
 
     @staticmethod
     def _clean_text(s: str) -> str:
-        return re.sub(r"\s+", " ", (s or "")).strip()
+        txt = re.sub(r"<[^>]+>", "", s or "")          # 去掉 <font color=Red> 之类
+        txt = txt.replace("&nbsp;", " ").replace("&amp;", "&")
+        return re.sub(r"\s+", " ", txt).strip()
 
     # ------------------------------------------------------------------ 章节树 ----
     def list_chapters(self, course: Course) -> list[Chapter]:
@@ -571,9 +573,19 @@ class ChaoxingAPI:
                         captcha_tries += 1
                         log.warning("遇到风控验证码，开始自动识别（失败会请你手动输入）…")
                         try:
+                            import concurrent.futures as _cf
+
                             from .captcha import solve
 
-                            if solve(self.s, ref):
+                            log.info("验证码: 开始处理（最多等 90 秒）")
+                            with _cf.ThreadPoolExecutor(max_workers=1) as _pool:
+                                _fut = _pool.submit(solve, self.s, ref)
+                                try:
+                                    _ok = bool(_fut.result(timeout=90))
+                                except _cf.TimeoutError:
+                                    log.warning("验证码处理超时（>90s），放弃本轮")
+                                    _ok = False
+                            if _ok:
                                 log.info("验证码已通过，重试接口")
                                 time.sleep(1.5)
                                 continue
@@ -756,7 +768,7 @@ class ChaoxingAPI:
                     kind=kind,
                     job_id=jid,
                     object_id=obj,
-                    title=name[:80],
+                    title=self._clean_text(name[:80]),
                     finished=finished,
                     extra={
                         "mid": data.get("mid", ""),
@@ -863,7 +875,7 @@ class ChaoxingAPI:
             kind=kind,
             job_id=job_id,
             object_id=object_id,
-            title=title or f"{kind}:{object_id or job_id}",
+            title=self._clean_text(title or f"{kind}:{object_id or job_id}"),
             dtoken=dtoken,
             duration=duration,
             finished=finished or status in {"1", "pass", "finished"},

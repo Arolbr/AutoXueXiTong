@@ -18,6 +18,7 @@ import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -797,6 +798,7 @@ class _ProgressLine:
 
 LAST_ACTIVE = None      # 最近激活的播放器（Web 桥抓截图用）
 FACE_PLAYER = None      # 检测到人脸的那张标签页，桥接层优先用它截图
+FACE_LOCK = threading.Lock()   # 人脸核验串行：一次只处理一个泳道
 
 
 class VideoPlayer:
@@ -1108,9 +1110,22 @@ class VideoPlayer:
         而不是直接判失败（大学英语就是这种课）。
         """
         global FACE_PLAYER
-        FACE_PLAYER = self          # 记住是哪张标签页需要人脸，桥接层优先截它
+        label = getattr(self, "label", "?")
+        # 串行化：别的泳道正在做人脸时，这里排队等，避免同时操作同一个 Chrome
+        log.info("核验[%s] 等待人脸锁…", label)
+        with FACE_LOCK:
+            log.info("核验[%s] 开始处理", label)
+            FACE_PLAYER = self          # 记住是哪张标签页需要人脸，桥接层优先截它
+            try:
+                return self._wait_face_clear_locked(minutes)
+            finally:
+                log.info("核验[%s] 处理结束", label)
 
-        # ---- 优先：接口直接提交人脸（移植自 CxKitty，比假摄像头可靠） ----
+    def _wait_face_clear_locked(self, minutes: int) -> bool:
+        global FACE_PLAYER
+        FACE_PLAYER = self
+
+        # ---- 优先：接口直接提交人脸（比假摄像头稳定，不依赖页面 DOM） ----
         hook = getattr(self, "face_hook", None)
         if hook is not None:
             log.info("检测到人脸，尝试接口提交…")
@@ -1395,6 +1410,16 @@ class VideoPlayer:
                 vids = self._parse(state)
                 # 卡住检测：有视频但进度/时长三轮不变 → 强制 play 一次
                 _sig = (vids[0].get("d", 0), vids[0].get("t", 0)) if vids else None
+                # 只认"有真实时长"的播放器；页面里的广告/占位 video 不算
+                _real = [v for v in (vids or []) if float(v.get("d") or 0) > 0]
+                if vids and not _real:
+                    self._no_dur = getattr(self, "_no_dur", 0) + 1
+                    if self._no_dur in (5, 15, 30):
+                        log.info("页面有 %d 个 video 但都没有时长，等待播放器初始化…",
+                                 len(vids))
+                    time.sleep(0.5)
+                    continue
+                self._no_dur = 0
                 # 空页/无 video 的自愈：连续几轮都拿不到视频就主动救一下
                 if not vids:
                     self._empty = getattr(self, "_empty", 0) + 1
@@ -1412,8 +1437,8 @@ class VideoPlayer:
                     self._empty = 0
                 if _sig is not None and _sig == getattr(self, "_last_sig", None):
                     self._stall = getattr(self, "_stall", 0) + 1
-                    if self._stall >= 3 and self._stall % 3 == 0:
-                        log.info("播放停滞，尝试强制恢复")
+                    if self._stall >= 3 and self._stall % 6 == 0:
+                        log.info("播放停滞（%d 轮），尝试强制恢复", self._stall)
                         self.force_play()
                 else:
                     self._stall = 0

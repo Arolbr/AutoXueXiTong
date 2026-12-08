@@ -66,30 +66,163 @@ _FAIL_HINTS = ("验证码错误", "验证码不正确", "验证码有误", "已�
                "\"status\":false", "\"success\":false")
 
 
-def _engine():
-    global _ocr
-    if _ocr is None:
-        import ddddocr
+_rapid: Any = None
+_rapid_broken = False
 
-        _ocr = ddddocr.DdddOcr(show_ad=False)
-        log.info("ddddocr 已加载")
+
+def warmup() -> str:
+    """启动时预热：优先 RapidOCR，其次 ddddocr。返回实际可用的引擎名。"""
+    if _rapid_engine(30) is not None:
+        return "rapidocr"
+    if _engine(20) is not None:
+        return "ddddocr"
+    return ""
+
+
+def _rapid_engine(timeout: float = 30.0):
+    """优先用 RapidOCR（对线程环境更稳），没装就返回 None。"""
+    global _rapid, _rapid_broken
+    if _rapid is not None:
+        return _rapid
+    if _rapid_broken:
+        return None
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception as exc:  # noqa: BLE001
+        _rapid_broken = True
+        log.info("RapidOCR 未安装（%s），改用 ddddocr", exc)
+        return None
+
+    import threading as _th
+
+    box: dict = {}
+    done = _th.Event()
+
+    def _init() -> None:
+        try:
+            box["eng"] = RapidOCR()
+        except Exception as exc:  # noqa: BLE001
+            box["err"] = exc
+        finally:
+            done.set()
+
+    _th.Thread(target=_init, daemon=True).start()
+    if not done.wait(timeout):
+        _rapid_broken = True
+        log.info("RapidOCR 初始化超时（>%ds），改用 ddddocr", int(timeout))
+        return None
+    if "err" in box:
+        _rapid_broken = True
+        log.info("RapidOCR 初始化失败（%s），改用 ddddocr", box["err"])
+        return None
+    _rapid = box["eng"]
+    log.info("验证码: RapidOCR 已就绪")
+    return _rapid
+
+
+_ocr_broken = False
+
+
+def _engine(timeout: float = 20.0):
+    """加载 ddddocr。首次初始化可能很慢甚至卡死，这里加超时保护。"""
+    global _ocr, _ocr_broken
+    if _ocr is not None:
+        return _ocr
+    if _ocr_broken:
+        return None
+
+    import threading as _th
+
+    # 主线程里 onnxruntime 初始化很稳（实测 0.1s）；子线程里偶发死锁，所以主线程直连
+    if _th.current_thread() is _th.main_thread():
+        try:
+            import ddddocr
+
+            _ocr = ddddocr.DdddOcr(show_ad=False)
+            log.info("验证码: ddddocr 已就绪（主线程直连）")
+            return _ocr
+        except Exception as exc:  # noqa: BLE001
+            _ocr_broken = True
+            log.error("ddddocr 初始化失败: %s", exc)
+            return None
+
+    box: dict = {}
+    done = _th.Event()
+
+    def _init() -> None:
+        try:
+            import ddddocr
+
+            box["eng"] = ddddocr.DdddOcr(show_ad=False)
+        except Exception as exc:  # noqa: BLE001
+            box["err"] = exc
+        finally:
+            done.set()
+
+    log.info("验证码: 正在加载 ddddocr（最多等 %d 秒）…", int(timeout))
+    _t = _th.Thread(target=_init, daemon=True)
+    _t.start()
+    if not done.wait(timeout):
+        _ocr_broken = True
+        log.error("ddddocr 初始化超时（>%ds），本次改为纯人工输入", int(timeout))
+        return None
+    if "err" in box:
+        _ocr_broken = True
+        log.error("ddddocr 初始化失败: %s", box["err"])
+        return None
+    _ocr = box["eng"]
+    log.info("验证码: ddddocr 已就绪")
     return _ocr
 
 
-def _normalize_code(raw: str, limit: int = MAX_CODE) -> str:
-    """只留字母数字，并限制长度。用户可能带着空格/标点粘贴进来。"""
-    return re.sub(r"[^0-9a-zA-Z]", "", raw or "")[:limit]
+def _normalize_code(raw: Any) -> str:
+    """把识别结果洗成纯字母数字（验证码只认这四/五位）。"""
+    if not raw:
+        return ""
+    txt = "".join(ch for ch in str(raw) if ch.isalnum())
+    return txt.lower()[:6]   # 学习通验证码最长 6 位
 
 
-def recognize(img_bytes: bytes, tries: int = 2) -> str:
-    """识别验证码，失败返回空串。"""
-    eng = _engine()
-    for i in range(tries):
+def recognize(img_bytes: bytes, tries: int = 2, timeout: float = 20.0) -> str:
+    """识别验证码：RapidOCR 优先，失败再退 ddddocr。"""
+    rap = _rapid_engine()
+    if rap is not None:
         try:
-            txt = eng.classification(img_bytes) or ""
+            res = rap(img_bytes)
+            items = res[0] if isinstance(res, tuple) else res
+            texts = "".join(str(it[1]) for it in (items or []) if len(it) > 1)
+            code = _normalize_code(texts)
+            if len(code) >= 4:
+                return code
+            log.debug("RapidOCR 结果不足: %r", texts)
         except Exception as exc:  # noqa: BLE001
-            log.debug("ddddocr 异常: %s", exc)
-            txt = ""
+            log.debug("RapidOCR 识别异常: %s", exc)
+
+    eng = _engine()
+    if eng is None:
+        return ""
+
+    import threading as _th
+
+    for i in range(tries):
+        box: dict = {}
+        done = _th.Event()
+
+        def _run() -> None:
+            try:
+                box["txt"] = eng.classification(img_bytes) or ""
+            except Exception as exc:  # noqa: BLE001
+                box["err"] = exc
+            finally:
+                done.set()
+
+        _th.Thread(target=_run, daemon=True).start()
+        if not done.wait(timeout):
+            log.warning("验证码识别超时（>%ds）", int(timeout))
+            return ""
+        if "err" in box:
+            log.debug("ddddocr 异常: %s", box["err"])
+        txt = box.get("txt", "")
         clean = _normalize_code(txt)
         if len(clean) >= 4:
             return clean
@@ -386,6 +519,7 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
     # ---------- 阶段一：自动识别重试 ----------
     fetch_fail = 0
     for rnd in range(1, max_auto + 1):
+        log.info("验证码[%d/%d] 取图…", rnd, max_auto)
         img = _grab(session, referer, player, tries=1)
         if not img:
             fetch_fail += 1
@@ -401,7 +535,15 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
             time.sleep(2.0)
             continue
         fetch_fail = 0
+        log.info("验证码[%d/%d] 识别中（图 %d KB）…", rnd, max_auto, max(1, len(img) // 1024))
         code = recognize(img)
+        if code:
+            log.info("验证码识别结果: %s", code)
+        elif _ocr_broken:
+            log.warning("OCR 不可用，跳过自动识别，直接转人工输入")
+            break
+        else:
+            log.info("验证码识别失败（第 %d/%d 次）", rnd, max_auto)
         if not code:
             log.warning("验证码识别失败（第 %d/%d 次）", rnd, max_auto)
             time.sleep(0.8)
@@ -422,7 +564,8 @@ def solve(session: Any, referer: str = "", max_auto: int = MAX_AUTO,
         interactive = bool(sys.stdin) and sys.stdin.isatty()
     except Exception:  # noqa: BLE001
         interactive = False
-    if not interactive:
+    hook = PROMPT_HOOK
+    if not interactive and hook is None:
         log.error("当前不是交互式终端，无法手动输入验证码；请在命令行窗口里直接运行 run.bat")
         return False
 

@@ -43,7 +43,7 @@
 
 ```ini
 [account]
-cookie = _uid=12345678; UID=12345678; fid=1234; _d=1750000000000; vc3=xxxx...
+cookie = _uid=<uid>; UID=<uid>; fid=<fid>; _d=<时间戳>; vc3=<令牌>
 ```
 
 4. 验证：`R:\python\python.exe -m superstar login --cookie "复制的那串"`
